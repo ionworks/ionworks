@@ -1,7 +1,6 @@
 """Base classes for ionworks.pipeline."""
 
 from typing import Any, NoReturn
-import warnings
 
 import pybamm
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -346,10 +345,8 @@ class Pipeline(BaseSchema):
         """Resolve and validate each element config against its schema class.
 
         A field validator (not a model validator) so it also runs on
-        ``pipeline.elements = {...}`` reassignment, not just construction. Runs
-        ahead of ``SimplePipeline``'s expensive-element field validator, which
-        then classifies the resolved instances. Existing instances (e.g.
-        ``ArrayDataFit``) pass through unchanged.
+        ``pipeline.elements = {...}`` reassignment, not just construction. Existing
+        instances (e.g. ``ArrayDataFit``) pass through unchanged.
         """
         if isinstance(elements, dict):
             from ._element_registry import validate_element
@@ -394,107 +391,3 @@ class Pipeline(BaseSchema):
             config["description"] = self.description
 
         return config
-
-
-# Keep in sync with the backend's EXPENSIVE_ELEMENT_TYPES
-# (backend/src/pydantic_models/simple_pipelines.py).
-_EXPENSIVE_TYPES = frozenset({"data_fit", "array_data_fit", "validation"})
-
-
-class SimplePipeline(Pipeline):
-    """A pipeline that permits at most one expensive element.
-
-    .. warning::
-        Deprecated, and removed in a future release. Use :class:`Pipeline`,
-        which accepts the same elements.
-
-    ``SimplePipeline`` is identical to :class:`Pipeline` except that it
-    rejects configurations containing more than one expensive element
-    (``DataFit``, ``ArrayDataFit``, or ``Validation``) at construction time,
-    matching the constraint the SimplePipeline API endpoint enforces.
-
-    Parameters
-    ----------
-    elements : dict, optional
-        Mapping of element name to pipeline element (``DataFit``,
-        ``DirectEntry``, ``Validation``, ``Calculation``, …). At most
-        one element may be a ``DataFit``, ``ArrayDataFit``, or ``Validation``.
-    output_file : str, optional
-        Optional file path for persisting the final parameter values
-        produced by the pipeline. If ``None``, parameters are not
-        written to disk.
-    name : str, optional
-        Human-readable name for the pipeline, used in reports and logs.
-    description : str, optional
-        Free-text description of what the pipeline does.
-
-    Raises
-    ------
-    ValueError
-        If ``elements`` contains more than one ``DataFit``, ``ArrayDataFit``,
-        or ``Validation`` element.
-
-    Examples
-    --------
-    >>> entry = iw.pipeline.direct_entries.DirectEntry(
-    ...     parameters={"Ambient temperature [K]": 298.15},
-    ... )
-    >>> obj = iw.pipeline.objectives.OCPHalfCell(
-    ...     electrode="positive",
-    ...     data_input="path/to/ocp.csv",
-    ... )
-    >>> fit = iw.pipeline.DataFit(
-    ...     objectives={"ocp": obj},
-    ...     parameters={"Positive electrode capacity [A.h]": iw.pipeline.Parameter(
-    ...         "Positive electrode capacity [A.h]",
-    ...         initial_value=3.0,
-    ...         bounds=(2.0, 4.0),
-    ...     )},
-    ... )
-    >>> pipeline = iw.pipeline.SimplePipeline(
-    ...     elements={"known": entry, "ocp fit": fit},
-    ...     name="Single OCP fit",
-    ... )
-    >>> config = pipeline.to_config()
-    """
-
-    def __init__(self, *args: Any, **kwargs: Any):
-        # Not an access-time warning, which would fire on every ``import *``.
-        warnings.warn(
-            "iw.pipeline.SimplePipeline is deprecated and will be removed in a future "
-            "release. Use iw.pipeline.Pipeline, which accepts the same elements, and "
-            "submit it through the regular pipeline API. Migration guide: "
-            "https://docs.ionworks.com/build/parameterize/api#migrating-to-pipeline",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        super().__init__(*args, **kwargs)
-
-    @field_validator("elements")
-    @classmethod
-    def _validate_at_most_one_expensive_element(
-        cls, elements: dict | None
-    ) -> dict | None:
-        # A field (not model) validator so the constraint also re-runs on
-        # reassignment (``sp.elements = ...``), since BaseSchema enables
-        # ``validate_assignment``.
-        if elements is None:
-            return elements
-        # Raw dicts carry their own element_type; schema objects are classified
-        # via _get_element_type (the same mapping to_config uses).
-        expensive = [
-            name
-            for name, elem in elements.items()
-            if (
-                elem.get("element_type")
-                if isinstance(elem, dict)
-                else _get_element_type(elem)
-            )
-            in _EXPENSIVE_TYPES
-        ]
-        if len(expensive) > 1:
-            raise ValueError(
-                f"SimplePipeline allows at most one DataFit, ArrayDataFit, or Validation "
-                f"element, but got {len(expensive)}: {expensive}"
-            )
-        return elements

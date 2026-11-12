@@ -20,7 +20,11 @@ class IonworksError(Exception):
     status_code : int | None
         HTTP status code if applicable.
     error_code : str | None
-        Machine-readable error code from the server (e.g., ``"NOT_FOUND"``).
+        Machine-readable error code. For an HTTP error it is the server's (e.g.,
+        ``"NOT_FOUND"``). ``"JOB_FAILED"`` is assigned by the client, not the
+        server: ``wait_for_completion`` raises it when the job it waits on fails or
+        is canceled, and ``status_code`` is then None because every request
+        succeeded.
     """
 
     def __init__(
@@ -55,8 +59,121 @@ class IonworksError(Exception):
         super().__init__(self.message)
 
     def __str__(self) -> str:
-        """Return string representation of the error."""
+        """Return string representation of the error.
+
+        An error with an ``error_code`` but no HTTP status, such as
+        ``"JOB_FAILED"``, names the ``error_code`` where an HTTP error names its
+        status.
+        """
+        if self.status_code is None and self.error_code:
+            return f"error code: {self.error_code}, message: {self.message}"
         return f"error code: {self.status_code}, message: {self.message}"
+
+
+class AuthenticationError(IonworksError):
+    """Base class for any 401 — credentials missing, malformed, or stale.
+
+    Catch this to handle every authentication failure at once; catch a subclass to
+    react to a specific cause.
+    """
+
+
+class MissingCredentialsError(AuthenticationError):
+    """No credentials were sent (``MISSING_CREDENTIALS``).
+
+    Set ``IONWORKS_API_KEY``, or pass ``api_key=`` / ``token=`` to ``Client``.
+    """
+
+
+class InvalidTokenError(AuthenticationError):
+    """A bearer token could not be decoded or lacked a user id (``INVALID_TOKEN``).
+
+    Only relevant when authenticating with ``IONWORKS_API_TOKEN`` / ``token=``
+    rather than an API key.
+    """
+
+
+class ApiKeyError(AuthenticationError):
+    """Base class for authentication failures caused by the API key itself.
+
+    Catch this to handle any key problem; catch :class:`ApiKeyExpiredError` or
+    :class:`InvalidApiKeyError` to react to a specific cause.
+    """
+
+
+class InvalidApiKeyError(ApiKeyError):
+    """The API key does not match any key on the server (``INVALID_API_KEY``).
+
+    Usually a typo, a key from a different environment, or a key that has since
+    been regenerated — regenerating invalidates the previous key immediately.
+    """
+
+
+class ApiKeyExpiredError(ApiKeyError):
+    """The API key was valid but has passed its expiry (``API_KEY_EXPIRED``).
+
+    Keys are issued with a fixed lifetime (one year by default). Generate a new
+    one in account settings. ``error_data`` carries ``expires_at`` so you can
+    report when it lapsed.
+
+    Examples
+    --------
+    >>> try:
+    ...     client.project.list()
+    ... except ApiKeyExpiredError as e:
+    ...     print(f"Key expired at {e.expires_at}; regenerate it in account settings")
+    """
+
+    @property
+    def expires_at(self) -> str | None:
+        """When the key expired, as an ISO-8601 string, if the server reported it."""
+        detail = (self.data or {}).get("detail") or {}
+        expires_at = detail.get("expires_at")
+        return str(expires_at) if expires_at is not None else None
+
+
+def _job_failed_error(
+    message: str,
+    *,
+    job_error_code: str | None,
+    job_error: str | None,
+    **detail: Any,
+) -> IonworksError:
+    """Build the error raised when waiting on a job that failed or was canceled.
+
+    Its ``error_code`` is ``"JOB_FAILED"``; why the job failed is in
+    ``data["detail"]``, as ``job_error_code`` (the job's machine-readable code,
+    such as ``"CONFIGURATION_ERROR"``, or ``None`` when it has none: it was
+    canceled, or failed before error codes were recorded) and ``job_error`` (its
+    message).
+
+    Parameters
+    ----------
+    message : str
+        The error's message.
+    job_error_code : str | None
+        The failed job's error code, or ``None`` if it has none.
+    job_error : str | None
+        The failed job's error message, or ``None`` if it has none.
+    **detail : Any
+        Further detail, such as the job's status and id.
+
+    Returns
+    -------
+    IonworksError
+        The error to raise.
+    """
+    return IonworksError(
+        {
+            "error_code": "JOB_FAILED",
+            "message": message,
+            "detail": {
+                **detail,
+                "job_error_code": job_error_code,
+                "job_error": job_error,
+            },
+        }
+    )
 
 
 class MeasurementProcessingError(IonworksError):
@@ -109,3 +226,33 @@ class MeasurementProcessingError(IonworksError):
         if len(self.failures) == 1:
             return f"measurement {self.measurement_id}: {self.message}"
         return self.message
+
+
+#: Unlisted codes fall back to :class:`IonworksError`, so a new server-side
+#: error code never breaks an older client.
+_ERROR_CODE_CLASSES: dict[str, type[IonworksError]] = {
+    "INVALID_API_KEY": InvalidApiKeyError,
+    "API_KEY_EXPIRED": ApiKeyExpiredError,
+    "MISSING_CREDENTIALS": MissingCredentialsError,
+    "INVALID_TOKEN": InvalidTokenError,
+    "UNAUTHENTICATED": AuthenticationError,
+}
+
+
+def error_class_for(error_code: str | None) -> type[IonworksError]:
+    """Return the exception class to raise for a server ``error_code``.
+
+    Parameters
+    ----------
+    error_code : str | None
+        The ``error_code`` field from the API error body, if present.
+
+    Returns
+    -------
+    type[IonworksError]
+        A specific subclass when the code is recognised, otherwise
+        :class:`IonworksError`.
+    """
+    if error_code is None:
+        return IonworksError
+    return _ERROR_CODE_CLASSES.get(error_code, IonworksError)

@@ -895,7 +895,6 @@ class MaterialPropertyDataset(BaseModel):
     nan_counts: dict[str, int] | None = None
     created_at: str | None = None
     source_pipeline_id: str | None = None
-    source_simple_pipeline_id: str | None = None
     source_analysis_id: str | None = None
     source_label: str | None = None
 
@@ -953,7 +952,6 @@ class Analysis(BaseModel):
     metadata: dict = {}
     notes: str | None = None
     source_pipeline_id: str | None = None
-    source_simple_pipeline_id: str | None = None
     source_analysis_id: str | None = None
     source_label: str | None = None
     created_at: str | None = None
@@ -1160,6 +1158,11 @@ class Protocol(ResourceLinks):
     #: Original protocol text as the user entered it, when one was recorded.
     source_protocol: str | None = None
     created_by_email: str | None = None
+    #: ID of the versioned protocol this is a version of. Pass it to
+    #: :meth:`~ionworks.protocol.ProtocolClient.create` to save a new version.
+    protocol_id: str | None = None
+    #: Version number within ``protocol_id``, counting from 1.
+    version_no: int | None = None
 
 
 class ParsedProtocol(BaseModel):
@@ -1205,6 +1208,145 @@ class Study(ResourceLinks):
 
     id: str
     name: str
+
+
+# --- Dashboard Models --- #
+
+
+class DashboardDocument(BaseModel):
+    """A saved dashboard, plot, or draft inside a project.
+
+    ``kind`` decides what ``config`` holds. A ``dashboard`` stores
+    ``{"plotIds": [...], "layout": {...}}``; a ``plot`` (or a ``draft``, the
+    in-app agent's unsaved proposal) stores a recipe ``{"plan", "transform",
+    "params"}`` that the server executes on every render. See
+    :meth:`~ionworks.api.dashboard.DashboardClient.reference` for the recipe format.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    id: str
+    name: str
+    #: ``"dashboard"``, ``"plot"`` or ``"draft"``.
+    kind: str
+    config: dict[str, Any] = Field(default_factory=dict)
+    description: str | None = None
+    project_id: str | None = None
+    organization_id: str | None = None
+    #: For a draft: the saved plot it proposes to replace, if any.
+    parent_plot_id: str | None = None
+    #: For a draft: the dashboard it was proposed on.
+    dashboard_id: str | None = None
+    created_by: str | None = None
+    created_at: str | None = None
+    #: Pass back as ``expected_updated_at`` when updating; a save against a
+    #: stale value is rejected with a ``CONFLICT``.
+    updated_at: str | None = None
+
+    @property
+    def plot_ids(self) -> list[str]:
+        """The plots on a dashboard, in display order (empty for other kinds)."""
+        return list(self.config.get("plotIds", []))
+
+
+class DashboardDocumentVersion(BaseModel):
+    """A prior saved state of a dashboard or plot, recorded on each update."""
+
+    model_config = ConfigDict(extra="allow")
+
+    id: str
+    document_id: str
+    name: str
+    config: dict[str, Any] = Field(default_factory=dict)
+    description: str | None = None
+    recipe_hash: str | None = None
+    created_by: str | None = None
+    created_at: str | None = None
+
+
+class FigureResult(BaseModel):
+    """One executed plot recipe.
+
+    A recipe that fails comes back with ``ok=False`` and an ``error`` rather
+    than raising, so one bad plot never fails a batch.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    ok: bool
+    plot_id: str | None = None
+    #: The Plotly figure, ``{"data": [...], "layout": {...}}``.
+    figure: dict[str, Any] | None = None
+    error: str | None = None
+    #: Data-quality notes from execution (e.g. values outside a physical range).
+    warnings: list[str] = Field(default_factory=list)
+    cached: bool = False
+    #: Traces, points, trace names and axis ranges of the figure.
+    summary: dict[str, Any] | None = None
+    #: Per plan step: row/point counts and per-column min/max/NaN counts.
+    datasets_summary: dict[str, Any] | None = None
+    #: Sources, rows, points and milliseconds the execution cost.
+    cost: dict[str, Any] = Field(default_factory=dict)
+    provenance_summary: dict[str, int] = Field(default_factory=dict)
+    #: Resolved choices for each ``optionsFrom`` control, keyed by param name.
+    controls: dict[str, list[dict[str, Any]]] | None = None
+
+
+class ProjectDigest(BaseModel):
+    """Everything a project holds, from its records alone.
+
+    ``text`` is the same facts rendered as markdown, ready for a prompt; the
+    other fields (``measurements``, ``instances``, ``analyses``, ...) hold the
+    structured counts, names, JSON keys and analysis columns.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    fingerprint: str
+    generated_at: str
+    text: str
+
+
+class StudyDigest(BaseModel):
+    """What one simulation study's runs hold, for plotting them.
+
+    ``text`` is the same facts rendered as markdown, ready for a prompt.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    study_id: str
+    name: str
+    description: str | None = None
+    simulation_count: int = 0
+    #: Job status -> simulations; a run still going has no results yet.
+    by_status: dict[str, int] = Field(default_factory=dict)
+    #: ``{"id", "name", "count"}`` per parameterized model (``id`` None for protocols).
+    models: list[dict[str, Any]] = Field(default_factory=list)
+    protocols: list[dict[str, Any]] = Field(default_factory=list)
+    #: Protocol inputs the runs set, read as ``row["experiment.parameters"][key]``.
+    input_keys: list[str] = Field(default_factory=list)
+    #: Design parameters the runs override, read as
+    #: ``row["design.design_parameters"][key]``.
+    design_keys: list[str] = Field(default_factory=list)
+    metrics_keys: list[str] = Field(default_factory=list)
+    #: Time-series columns a run stores by default; an older run may lack some.
+    stored_columns: list[str] = Field(default_factory=list)
+    #: Model name -> further variables a series step can name, computed on first
+    #: read. Empty unless requested with ``variables=True``.
+    model_variables: dict[str, list[str]] = Field(default_factory=dict)
+    text: str = ""
+
+
+class RecipeReference(BaseModel):
+    """The plot-recipe format, as served by the API."""
+
+    model_config = ConfigDict(extra="allow")
+
+    #: The recipe format (plan, transform, params) and source table as prose.
+    text: str
+    #: Per source: ``{"fields": [...], "filters": [...]}`` a list step may use.
+    sources: dict[str, dict[str, list[str]]] = Field(default_factory=dict)
 
 
 # --- Planned Measurement Models --- #

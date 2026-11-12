@@ -11,7 +11,7 @@ import time
 from typing import Any
 
 from ._project_id import inject_project_id, resolve_project_id
-from .errors import IonworksError
+from .errors import _job_failed_error
 from .models import (
     Optimization,
     _build_endpoint,
@@ -179,7 +179,9 @@ class OptimizationClient:
         TimeoutError
             If the optimization does not complete within the timeout.
         IonworksError
-            If the optimization fails and ``raise_on_failure`` is True.
+            If the optimization fails and ``raise_on_failure`` is True. Its
+            ``error_code`` is ``"JOB_FAILED"``, and ``data["detail"]`` holds the
+            optimization's ``job_error_code`` and ``job_error``.
         """
         deadline = time.time() + timeout
         terminal_states = {"succeeded", "failed", "canceled"}
@@ -196,17 +198,12 @@ class OptimizationClient:
             if status in terminal_states:
                 if status != "succeeded" and raise_on_failure:
                     error_msg = result.get("error", "Unknown error")
-                    raise IonworksError(
-                        {
-                            "error_code": "JOB_FAILED",
-                            "message": (
-                                f"Optimization {optimization_id} {status}: {error_msg}"
-                            ),
-                            "detail": {
-                                "status": status,
-                                "optimization_id": optimization_id,
-                            },
-                        }
+                    raise _job_failed_error(
+                        f"Optimization {optimization_id} {status}: {error_msg}",
+                        job_error_code=result.get("error_code"),
+                        job_error=result.get("error"),
+                        status=status,
+                        optimization_id=optimization_id,
                     )
                 return result
 

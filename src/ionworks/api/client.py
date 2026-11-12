@@ -10,7 +10,7 @@ import gzip
 import json as json_mod
 import logging
 import os
-from typing import Any, cast
+from typing import Any, NoReturn, cast
 from urllib.parse import urljoin
 
 import pandas as pd
@@ -28,9 +28,10 @@ from .cell_specification import CellSpecificationClient
 from .channel import ChannelClient
 from .custom_model import ModelClient
 from .cycler import CyclerClient
+from .dashboard import DashboardClient
 from .ecm import ECMClient
 from .electrolyte import ElectrolyteClient
-from .errors import IonworksError
+from .errors import IonworksError, error_class_for
 from .job import JobClient
 from .lab import LabClient
 from .material import MaterialClient
@@ -48,7 +49,6 @@ from .protocol import ProtocolClient
 from .protocol_group import ProtocolGroupClient
 from .raw_data import RawDataClient
 from .search import SearchClient
-from .simple_pipeline import SimplePipelineClient
 from .simulation import SimulationClient
 from .site import SiteClient
 from .study import StudyClient
@@ -285,7 +285,6 @@ class Client:
         # Initialize components
         self.job = JobClient(self)
         self.pipeline = PipelineClient(self)
-        self.simple_pipeline = SimplePipelineClient(self)
         self.cell_spec = CellSpecificationClient(self)
         self.cell_batch = CellBatchClient(self)
         self.cell_instance = CellInstanceClient(self)
@@ -301,6 +300,7 @@ class Client:
         self.parameterized_model = ParameterizedModelClient(self)
         self.model_builder = ModelBuilderClient(self)
         self.study = StudyClient(self)
+        self.dashboard = DashboardClient(self)
         self.optimization = OptimizationClient(self)
         self.organization = OrganizationClient(self)
         self.protocol = ProtocolClient(self)
@@ -317,20 +317,40 @@ class Client:
         # Backwards-compatible alias
         self.measurement = self.cell_measurement
 
+    @property
+    def simple_pipeline(self) -> NoReturn:
+        """Point code written for SimplePipeline at :attr:`pipeline`.
+
+        Raises
+        ------
+        AttributeError
+            Always, naming the replacement and the migration guide.
+        """
+        raise AttributeError(
+            "client.simple_pipeline was removed. Use client.pipeline, whose methods "
+            "have the same names, with an iw.pipeline.Pipeline. Migration guide: "
+            "https://docs.ionworks.com/build/parameterize/api#migrating-to-pipeline"
+        )
+
     def _raise_for_http_error(self, e: requests.exceptions.HTTPError, url: str) -> None:
         """Extract error details from an HTTP error response and raise."""
         correlation_id = e.response.headers.get("x-correlation-id")
         if correlation_id:
             print(f"x-correlation-id: {correlation_id}")
+        error_code: str | None = None
         try:
             error_body = e.response.json()
             if "error_code" in error_body:
                 error_detail = error_body
+                error_code = error_body.get("error_code")
             else:
                 error_detail = error_body.get("detail", str(e))
         except requests.exceptions.JSONDecodeError:
             error_detail = str(e)
-        raise IonworksError(error_detail, status_code=e.response.status_code) from None
+        # A named failure (expired vs. wrong API key) gets its own subclass so
+        # callers need not string-match; unknown codes stay IonworksError.
+        error_class = error_class_for(error_code)
+        raise error_class(error_detail, status_code=e.response.status_code) from None
 
     def _raise_for_request_error(
         self, e: requests.exceptions.RequestException, url: str

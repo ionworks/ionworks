@@ -17,7 +17,7 @@ from typing import Any, BinaryIO, cast
 
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
-from .errors import IonworksError
+from .errors import IonworksError, _job_failed_error
 
 
 class RcPairFit(BaseModel):
@@ -524,8 +524,10 @@ class ECMClient:
         TimeoutError
             If the timeout elapses before the job reaches a terminal state.
         IonworksError
-            If the job failed and ``raise_on_failure`` is True, or if it
-            completed without a result payload.
+            If the job failed and ``raise_on_failure`` is True, with
+            ``error_code`` ``"JOB_FAILED"`` and the job's ``job_error_code`` and
+            ``job_error`` in ``data["detail"]``; or if it completed without a
+            result payload.
         """
         job_id = job.job_id if isinstance(job, EcmFitJob) else job
         deadline = datetime.now(UTC) + timedelta(seconds=timeout)
@@ -538,9 +540,13 @@ class ECMClient:
             if job_status.is_terminal:
                 if job_status.is_failed:
                     if raise_on_failure:
-                        raise IonworksError(
+                        raise _job_failed_error(
                             f"ECM fit {job_id} {job_status.status}: "
-                            f"{job_status.error or 'unknown error'}"
+                            f"{job_status.error or 'unknown error'}",
+                            job_error_code=job_status.error_code,
+                            job_error=job_status.error,
+                            status=job_status.status,
+                            job_id=job_id,
                         )
                     return None
                 if not job_status.result:

@@ -13,9 +13,16 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import time
-from typing import Any, Literal, cast
+from typing import Annotated, Any, Literal, cast
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from ._dataframe import parquet_to_dataframe
 from ._project_id import resolve_project_id
@@ -24,9 +31,10 @@ from ._simulation_columns import (
     ensure_time_series_capacity_columns,
 )
 from ._simulation_settings import normalize_simulation_settings
-from .errors import IonworksError
+from .errors import _job_failed_error
 from .job import JobResponse
 from .models import PaginatedList, _build_endpoint, _parse_list_response
+from .pybamm_solution import RemoteSolution
 from .validators import DataFrame
 
 
@@ -138,6 +146,104 @@ class DOERow(_StrictModel):
     std: float | None = Field(default=None, description="Standard deviation")
 
 
+def _check_bounds(bounds: tuple[float, float] | None) -> tuple[float, float] | None:
+    if bounds is not None and not bounds[0] < bounds[1]:
+        raise ValueError(
+            f"bounds must be (lower, upper) with lower < upper; got {bounds}"
+        )
+    return bounds
+
+
+class LimitConstraint(_StrictModel):
+    """A bound a variable must stay within over the whole run."""
+
+    variable: str = Field(description="Model variable, e.g. 'Voltage [V]'.")
+    min: float | None = Field(
+        default=None,
+        description="The variable's minimum over the run must be at least this.",
+    )
+    max: float | None = Field(
+        default=None,
+        description="The variable's maximum over the run must be at most this.",
+    )
+
+    @model_validator(mode="after")
+    def _has_a_bound(self) -> LimitConstraint:
+        if self.min is None and self.max is None:
+            raise ValueError(f"Constraint on {self.variable!r} needs a min or a max.")
+        return self
+
+
+class LimitObjective(_StrictModel):
+    """What an operating limit optimizes: one statistic of a variable over the run."""
+
+    action: Literal["Maximize", "Minimize"] = Field(
+        description="Maximize or minimize the statistic."
+    )
+    variable: str = Field(description="Model variable, e.g. 'Time [s]'.")
+    metric: Literal["First", "Last", "Minimum", "Maximum", "Mean"] = Field(
+        default="Last", description="Statistic of the variable over the run."
+    )
+
+
+class OperatingLimitSpec(_StrictModel):
+    """The value of one protocol input that optimizes an objective under constraints."""
+
+    kind: Literal["operating_limit"] = "operating_limit"
+    input: str = Field(
+        description='Protocol input searched, read as input["<name>"], e.g. '
+        "'Cruise time [s]'. Any value given for it in the experiment is ignored."
+    )
+    bounds: tuple[float, float] = Field(description="(lower, upper) range searched.")
+    objective: LimitObjective = Field(
+        description="What the limit optimizes, e.g. maximize the last 'Time [s]' "
+        "for the longest mission."
+    )
+    constraints: list[LimitConstraint] = Field(
+        min_length=1, description="Bounds the run must stay within."
+    )
+    tolerance: float = Field(
+        default=1e-4, gt=0, description="Bracket width, as a fraction of the bounds."
+    )
+    name: str | None = Field(
+        default=None,
+        description="Metric name of the limit; defaults to the input's name.",
+    )
+
+    _bounds_ordered = field_validator("bounds")(_check_bounds)
+
+
+class PeakPowerSpec(_StrictModel):
+    """The highest constant power the protocol's input["Power [W]"] pulse holds."""
+
+    kind: Literal["peak_power"] = "peak_power"
+    voltage_limit: float | None = Field(
+        default=None,
+        description="Voltage the run may not reach [V]; defaults to the protocol's "
+        "own safety limit, else the model's lower cut-off for discharge and upper "
+        "cut-off for charge.",
+    )
+    direction: Literal["Discharge", "Charge"] = Field(
+        default="Discharge", description="Peak discharge power, or peak charge power."
+    )
+    bounds: tuple[float, float] | None = Field(
+        default=None,
+        description="Power range searched [W]; defaults to 1/100 to 100 times the "
+        "cell's 1C power.",
+    )
+    tolerance: float = Field(
+        default=1e-5, gt=0, description="Bracket width, as a fraction of the bounds."
+    )
+
+    _bounds_ordered = field_validator("bounds")(_check_bounds)
+
+
+#: An operating-limit search, selected by ``kind``.
+OperatingLimitConfig = Annotated[
+    OperatingLimitSpec | PeakPowerSpec, Field(discriminator="kind")
+]
+
+
 class DesignParametersDOE(_StrictModel):
     """Design of experiments configuration."""
 
@@ -189,7 +295,9 @@ class SimulationCondition(_StrictModel):
         description=(
             "Values for the protocol's inputs in this run, e.g. "
             "{'Temperature [°C]': 25}. Override the request's shared "
-            "experiment_parameters."
+            "experiment_parameters. 'Initial hysteresis state' sets the cell's "
+            "hysteresis history, from -1 (after a discharge) through 0 (average) "
+            "to 1 (after a charge); it is rejected for a model without hysteresis."
         ),
     )
     design_parameters: dict[str, DesignParameterValue] = Field(
@@ -241,8 +349,10 @@ class ProtocolSimulationBatchRequest(_StrictModel):
     experiment_parameters: dict[str, float | str] | None = Field(
         default=None,
         description=(
-            "Experiment parameters for any inputs in the protocol. With "
-            "``conditions``, a shared default each condition can override."
+            "Experiment parameters for any inputs in the protocol, plus an "
+            "optional 'Initial hysteresis state' for a model with hysteresis, from "
+            "-1 (after a discharge) to 1 (after a charge). With ``conditions``, a shared default each condition can "
+            "override."
         ),
     )
     max_backward_jumps: int | None = Field(
@@ -291,6 +401,21 @@ class ProtocolSimulationBatchRequest(_StrictModel):
         ),
     )
 
+    operating_limit: OperatingLimitConfig | None = Field(
+        default=None,
+        description=(
+            "Run the protocol at the limit of one of its inputs instead of at a "
+            "given value, found by bisection; the limit is reported in the "
+            "simulation's metrics. A PeakPowerSpec (or {'kind': 'peak_power', ...}) "
+            'for the highest power the steps with value input["Power [W]"] hold '
+            "for their full duration before the voltage limit ends the run, or an "
+            "OperatingLimitSpec (or {'kind': 'operating_limit', ...}) for the value "
+            "of any input optimizing an objective while every constrained variable "
+            "stays within its min/max over the run. A value given for the searched "
+            "input in experiment_parameters is ignored."
+        ),
+    )
+
     @model_validator(mode="after")
     def _exactly_one_protocol_source(self) -> ProtocolSimulationBatchRequest:
         if (self.protocol_experiment is None) == (self.protocol_id is None):
@@ -329,6 +454,16 @@ class SimulationResponse(BaseModel):
         "design and options) already existed, finished or still running, and "
         "was returned instead of starting a new one.",
     )
+
+
+def _operating_limit_payload(
+    spec: OperatingLimitSpec | PeakPowerSpec | None,
+) -> dict[str, Any] | None:
+    """The fields the caller set, plus ``kind``, so the backend applies its own
+    defaults and a run dedups against one that sent the same dict."""
+    if spec is None:
+        return None
+    return {"kind": spec.kind, **spec.model_dump(mode="json", exclude_unset=True)}
 
 
 def _has_table(design_parameters: dict[str, Any]) -> bool:
@@ -463,8 +598,10 @@ class SimulationClient:
               protocol and name fields
             - protocol_id: id of a saved protocol, in place of
               ``protocol_experiment`` (provide exactly one)
-            - experiment_parameters: Optional dict with initial_soc and
-              initial_temperature
+            - experiment_parameters: Optional dict with the protocol's inputs,
+              e.g. ``{"Initial SOC [%]": 50, "Temperature [°C]": 25}``, and
+              ``"Initial hysteresis state"`` (-1 after a discharge, 0 average,
+              1 after a charge) for a model with hysteresis
             - design_parameters: Optional ``dict[str, float | ParameterTable]``
               — design parameter overrides for this single simulation. A
               function-valued parameter takes a table ``{"x": [...], "y":
@@ -481,6 +618,11 @@ class SimulationClient:
               keys you mean to change: restating the model's own settings
               still counts as different numerics, so the run is not
               deduplicated against one that sent none.
+            - operating_limit: Optional ``PeakPowerSpec`` or
+              ``OperatingLimitSpec`` (or its dict form) — run at the limit of one
+              protocol input (peak power, maximum flight time) found by
+              bisection; the limit is reported in the simulation's metrics. See
+              :class:`ProtocolSimulationBatchRequest` for the two kinds.
 
         Returns
         -------
@@ -583,6 +725,11 @@ class SimulationClient:
               keys you mean to change: restating the model's own settings
               still counts as different numerics, so the run is not
               deduplicated against one that sent none.
+            - operating_limit: Optional ``PeakPowerSpec`` or
+              ``OperatingLimitSpec`` (or its dict form) — run at the limit of one
+              protocol input (peak power, maximum flight time) found by
+              bisection; the limit is reported in the simulation's metrics. See
+              :class:`ProtocolSimulationBatchRequest` for the two kinds.
 
         Returns
         -------
@@ -664,6 +811,9 @@ class SimulationClient:
             "study_id": validated_config.study_id,
             "extra_variables": validated_config.extra_variables,
             "simulation_settings": validated_config.simulation_settings,
+            "operating_limit": _operating_limit_payload(
+                validated_config.operating_limit
+            ),
             # Scopes a quick model's parameterized model to the project; the
             # backend rejects a quick model that has no project to belong to.
             "project_id": project_id,
@@ -825,12 +975,167 @@ class SimulationClient:
             )
         return statuses
 
+    def submit(
+        self,
+        simulation: Any,
+        t_eval: Any = None,
+        *,
+        initial_soc: float,
+        inputs: dict[str, float] | None = None,
+        solver: Any = None,
+        project_id: str | None = None,
+        timeout: float = 600,
+        poll_interval: float = 2,
+    ) -> RemoteSolution:
+        """Run a ``pybamm.Simulation`` on Ionworks and return its solution at once.
+
+        The model, parameter values and experiment (or ``t_eval``) are sent as data
+        and rebuilt on the server, so no Python code leaves this machine. A built-in
+        ``pybamm.lithium_ion`` model maps to a model in the project by class and
+        options; any other model, or a built-in one edited after construction, is
+        serialised with pybamm and uploaded to the project once. An identical
+        earlier run in the project is reused instead of re-solved.
+
+        Parameters
+        ----------
+        simulation : pybamm.Simulation
+            The simulation to run. Its ``solver``, ``var_pts``, ``submesh_types``
+            and ``spatial_methods``, where they differ from the model's defaults,
+            are sent as the run's ``simulation_settings``.
+        t_eval : array-like, optional
+            Required without an experiment, starting at 0; the run lasts until its
+            last value.
+        initial_soc : float
+            Initial state of charge as a fraction between 0 and 1. The server sets
+            the start state from it rather than from the parameter set's initial
+            concentrations.
+        inputs : dict[str, float], optional
+            Values for parameters set to ``"[input]"``, by parameter name. They are
+            sent as the run's design parameters, so runs that differ only in their
+            inputs share one parameterized model.
+        solver : pybamm.BaseSolver, optional
+            Replaces the simulation's solver for this run. The server runs
+            ``IDAKLUSolver``, ``AlgebraicSolver`` and ``NonlinearSolver``.
+        project_id : str, optional
+            Project to run in. Defaults to the client's project.
+        timeout : float, optional
+            Seconds the solution waits for the run, or for a variable's evaluation.
+            Defaults to 600.
+        poll_interval : float, optional
+            Seconds between status polls. Defaults to 2.
+
+        Returns
+        -------
+        RemoteSolution
+            Read like a ``pybamm.Solution``; the first read of ``t`` or a variable
+            waits for the run. Its ``simulation_id`` rebuilds it in another session
+            with :meth:`solution`.
+
+        Raises
+        ------
+        NotImplementedError
+            If the simulation uses something the server cannot run as described
+            (e.g. a geometry override, a ``t_eval`` not starting at 0, or an
+            unsupported solver), raised before anything is submitted.
+        RuntimeError
+            If the installed pybamm is not the version the server runs.
+
+        Examples
+        --------
+        >>> sim = pybamm.Simulation(pybamm.lithium_ion.SPM(), experiment=experiment)
+        >>> solution = client.simulation.submit(sim, initial_soc=1)
+        >>> solution["Voltage [V]"].entries
+        """
+        from ._pybamm_submit import submit
+
+        return submit(
+            self.client,
+            simulation,
+            t_eval,
+            initial_soc=initial_soc,
+            inputs=inputs,
+            solver=solver,
+            project_id=project_id,
+            timeout=timeout,
+            poll_interval=poll_interval,
+        )
+
+    def submit_batch(
+        self, simulations: list[Any], **kwargs: Any
+    ) -> list[RemoteSolution]:
+        """Submit several ``pybamm.Simulation`` runs at once, for a sweep.
+
+        Submissions go out concurrently, and the server solves the runs in
+        parallel. List the variables you will read as each simulation's
+        ``output_variables``, so every run stores them rather than evaluating them
+        one run at a time on first read.
+
+        Parameters
+        ----------
+        simulations : list of pybamm.Simulation
+            The runs.
+        **kwargs
+            Passed to :meth:`submit` for every run (``initial_soc`` is required).
+
+        Returns
+        -------
+        list[RemoteSolution]
+            One solution per simulation, in order.
+        """
+        if not simulations:
+            return []
+        with ThreadPoolExecutor(max_workers=min(8, len(simulations))) as pool:
+            return list(pool.map(lambda sim: self.submit(sim, **kwargs), simulations))
+
+    def solution(
+        self,
+        simulation_id: str,
+        *,
+        period: float | None = None,
+        timeout: float = 600,
+        poll_interval: float = 2,
+    ) -> RemoteSolution:
+        """Return the pybamm-style solution of a submitted simulation.
+
+        Use it to collect a run from :meth:`submit` in another session.
+
+        Parameters
+        ----------
+        simulation_id : str
+            Id of the simulation, e.g. ``RemoteSolution.simulation_id``.
+        period : float, optional
+            Recording interval to resample each step at, in seconds, as the
+            experiment's ``period`` did. Defaults to the stored times.
+        timeout : float, optional
+            Seconds to wait for the run, or for a variable's evaluation. Defaults
+            to 600.
+        poll_interval : float, optional
+            Seconds between status polls. Defaults to 2.
+
+        Returns
+        -------
+        RemoteSolution
+            The solution; the first read waits for the run if it has not finished.
+        """
+        return RemoteSolution(
+            self.client,
+            simulation_id,
+            period=period,
+            timeout=timeout,
+            poll_interval=poll_interval,
+        )
+
     def get_result(self, simulation_id: str) -> SimulationResult:
         """Get simulation data/result for a completed simulation.
 
         Downloads ``time_series.parquet`` and ``steps.parquet`` via signed-URL
         redirects, and loads ``metrics`` from the simulation record. Callers
         see the same :class:`SimulationResult` shape as before.
+
+        Columns follow the Ionworks convention: ``"Discharge capacity [A.h]"`` and
+        ``"Charge capacity [A.h]"`` are positive and restart at zero on every step.
+        A :class:`RemoteSolution` from :meth:`submit` reports pybamm's signed,
+        continuous capacity under the same name instead.
 
         Parameters
         ----------
@@ -1032,7 +1337,13 @@ class SimulationClient:
         TimeoutError
             If timeout is reached before all simulations complete.
         IonworksError
-            If a simulation fails and *raise_on_failure* is True.
+            If a simulation fails and *raise_on_failure* is True. Its
+            ``error_code`` is ``"JOB_FAILED"``, and ``data["detail"]`` holds the
+            failed simulation's ``status``, ``simulation_id``, ``job_error_code``
+            and ``job_error``. For a batch, those describe the first failed
+            simulation in the order the IDs were given, and
+            ``data["detail"]["failures"]`` maps every failed simulation ID to
+            its ``status``, ``job_error_code`` and ``job_error``.
         """
         is_single = isinstance(simulation_id, str)
         simulation_ids = [simulation_id] if is_single else simulation_id  # type: ignore[list-item]
@@ -1046,7 +1357,13 @@ class SimulationClient:
             if sid in failed and raise_on_failure:
                 job = failed[sid]
                 error = job.error or "unknown error"
-                raise IonworksError(f"Simulation {sid} {job.status}: {error}")
+                raise _job_failed_error(
+                    f"Simulation {sid} {job.status}: {error}",
+                    job_error_code=job.error_code,
+                    job_error=job.error,
+                    status=job.status,
+                    simulation_id=sid,
+                )
             if sid not in completed:
                 if sid in failed:
                     return failed[sid].model_dump()
@@ -1062,7 +1379,25 @@ class SimulationClient:
                     error = job.error or "unknown error"
                     failure_msgs.append(f"  {sid}: {job.status}: {error}")
                 msg = f"{len(failed)} simulation(s) failed:\n" + "\n".join(failure_msgs)
-                raise IonworksError(msg)
+                # ``failed`` is in the order the polls saw each failure; the top
+                # level follows the order the caller gave the IDs instead.
+                first_sid = next(sid for sid in simulation_ids if sid in failed)
+                first = failed[first_sid]
+                raise _job_failed_error(
+                    msg,
+                    job_error_code=first.error_code,
+                    job_error=first.error,
+                    status=first.status,
+                    simulation_id=first_sid,
+                    failures={
+                        sid: {
+                            "status": job.status,
+                            "job_error_code": job.error_code,
+                            "job_error": job.error,
+                        }
+                        for sid, job in failed.items()
+                    },
+                )
             import warnings
 
             warnings.warn(

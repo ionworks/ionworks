@@ -2,7 +2,7 @@
 
 ``import ionworks as iw`` loads none of the subpackages; each loads on first
 attribute access (``iw.api.Client()``, ``iw.data.DataLoader``, ``iw.pipeline``,
-``iw.util``), so a bare import stays light and does not pull in PyBaMM.
+``iw.util``, ``iw.pybamm``), so a bare import stays light and does not pull in PyBaMM.
 """
 
 import importlib as _importlib
@@ -25,7 +25,7 @@ else:
 
 __version__ = _version("ionworks")
 
-__all__ = ["api", "data", "pipeline", "util"]
+__all__ = ["api", "data", "pipeline", "pybamm", "util"]
 
 
 def __getattr__(name):

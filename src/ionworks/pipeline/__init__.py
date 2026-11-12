@@ -50,7 +50,7 @@ from ._element_registry import (
 
 # Top-level schema entry points.
 from .analysis import LinearConfidenceInterval, SobolSensitivity
-from .base import BaseSchema, Pipeline, SimplePipeline
+from .base import BaseSchema, Pipeline
 from .data_fit import ArrayDataFit, DataFit, DataFitOptions
 from .data_loader import (
     AnalysisSpec,
@@ -92,7 +92,18 @@ _TOP_LEVEL_DEPRECATED = {
 }
 
 
+#: Raised for ``iw.pipeline.SimplePipeline``, so code written against it learns what
+#: replaced it rather than meeting a bare "no attribute".
+_SIMPLE_PIPELINE_REMOVED = (
+    "iw.pipeline.SimplePipeline was removed. Use iw.pipeline.Pipeline, which "
+    "accepts the same elements, and submit it with client.pipeline. Migration guide: "
+    "https://docs.ionworks.com/build/parameterize/api#migrating-to-pipeline"
+)
+
+
 def __getattr__(name: str):
+    if name == "SimplePipeline":
+        raise AttributeError(_SIMPLE_PIPELINE_REMOVED)
     if name in _TOP_LEVEL_DEPRECATED:
         submodule, submodule_path = _TOP_LEVEL_DEPRECATED[name]
         warnings.warn(
@@ -131,7 +142,6 @@ __all__ = [
     "PosteriorResult",
     "RegressionResult",
     "SensitivityResult",
-    "SimplePipeline",
     "SobolSensitivity",
     "TimeSeriesSpec",
     "Validation",

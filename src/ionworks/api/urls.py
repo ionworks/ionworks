@@ -227,6 +227,24 @@ class UrlsClient:
         """
         return self._project_path(f"/studies/{study_id}", project_id)
 
+    def dashboard(self, dashboard_id: str, project_id: str | None = None) -> str:
+        """Build a link to a dashboard page.
+
+        Parameters
+        ----------
+        dashboard_id : str
+            The dashboard ID.
+        project_id : str | None, optional
+            The project ID the dashboard belongs to. Defaults to the client's
+            project_id.
+
+        Returns
+        -------
+        str
+            URL of the dashboard page.
+        """
+        return self._project_path(f"/dashboard/{dashboard_id}", project_id)
+
     def simulation(
         self,
         simulation_id: str,

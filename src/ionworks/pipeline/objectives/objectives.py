@@ -933,9 +933,12 @@ class DesignObjective(BaseObjective):
     validate_against_experiment_steps: bool = Field(
         default=True,
         description=(
-            "When True, validate that the simulation completed all steps of the "
-            "configured experiment before scoring the design objective. Default "
-            "is True."
+            "When True, an evaluation whose simulation did not complete every step "
+            "of the configured experiment fails. When False, it is scored on the "
+            "steps it completed, such as when a step infeasible at its start was "
+            "skipped; one the solver could not finish, because it failed partway "
+            "through a step, still fails, so it is never the optimum. Default is "
+            "True."
         ),
     )
     output_variables_full: list[str] | None = Field(

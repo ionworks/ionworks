@@ -23,7 +23,16 @@ from .cache import (
 from .client import Client
 from .ecm import EcmFitJob, FitResults, RcPairFit, SaveToProjectResponse
 from .electrolyte import ElectrolyteClient
-from .errors import IonworksError, MeasurementProcessingError
+from .errors import (
+    ApiKeyError,
+    ApiKeyExpiredError,
+    AuthenticationError,
+    InvalidApiKeyError,
+    InvalidTokenError,
+    IonworksError,
+    MeasurementProcessingError,
+    MissingCredentialsError,
+)
 from .models import (
     KNOWN_ANALYSIS_TYPES,
     Analysis,
@@ -40,6 +49,9 @@ from .models import (
     Cycler,
     CyclerDetail,
     CyclerServiceEvent,
+    DashboardDocument,
+    DashboardDocumentVersion,
+    FigureResult,
     FlatChannel,
     LabChannel,
     LabCycler,
@@ -56,6 +68,7 @@ from .models import (
     OrganizationMember,
     OrganizationUsage,
     ProjectMembership,
+    ProjectDigest,
     ProjectRoleInfo,
     PaginatedList,
     ParameterizedModel,
@@ -66,16 +79,25 @@ from .models import (
     Protocol,
     ProtocolGroup,
     RawData,
+    RecipeReference,
     SearchResponse,
     SearchResult,
     SimulationUsage,
     Site,
     SiteDetail,
     Study,
+    StudyDigest,
     Utilization,
 )
 from .navigator import Navigator
-from .simulation import SimulationResult
+from .pybamm_solution import RemoteSolution, RemoteVariable
+from .simulation import (
+    LimitConstraint,
+    LimitObjective,
+    OperatingLimitSpec,
+    PeakPowerSpec,
+    SimulationResult,
+)
 from .validators import (
     IssueCode,
     MeasurementValidationError,
@@ -85,6 +107,10 @@ from .validators import (
 )
 
 __all__ = [
+    "PeakPowerSpec",
+    "OperatingLimitSpec",
+    "LimitObjective",
+    "LimitConstraint",
     "KNOWN_ANALYSIS_TYPES",
     "Analysis",
     "AnalysisColumnSpec",
@@ -100,13 +126,22 @@ __all__ = [
     "Cycler",
     "CyclerDetail",
     "CyclerServiceEvent",
+    "DashboardDocument",
+    "DashboardDocumentVersion",
+    "FigureResult",
     "EcmFitJob",
     "ElectrolyteClient",
     "FitResults",
     "FlatChannel",
     "Client",
+    "ApiKeyError",
+    "ApiKeyExpiredError",
+    "AuthenticationError",
+    "InvalidApiKeyError",
+    "InvalidTokenError",
     "IonworksError",
     "MeasurementProcessingError",
+    "MissingCredentialsError",
     "LabChannel",
     "LabCycler",
     "LabMeasurementSummary",
@@ -125,6 +160,7 @@ __all__ = [
     "OrganizationMember",
     "OrganizationUsage",
     "ProjectMembership",
+    "ProjectDigest",
     "ProjectRoleInfo",
     "PaginatedList",
     "ParameterizedModel",
@@ -135,15 +171,19 @@ __all__ = [
     "Protocol",
     "ProtocolGroup",
     "RawData",
+    "RecipeReference",
     "RcPairFit",
     "SaveToProjectResponse",
     "SearchResponse",
     "SearchResult",
+    "RemoteSolution",
+    "RemoteVariable",
     "SimulationResult",
     "SimulationUsage",
     "Site",
     "SiteDetail",
     "Study",
+    "StudyDigest",
     "Utilization",
     "ValidationIssue",
     "clear_cache",

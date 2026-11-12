@@ -25,7 +25,7 @@ from pydantic import (
 )
 
 from ._project_id import resolve_env_project_id, resolve_project_id
-from .errors import IonworksError
+from .errors import IonworksError, _job_failed_error
 from .models import (
     PaginatedList,
     ResourceLinks,
@@ -152,7 +152,7 @@ def _coerce_element_result(
     elif "x" in raw and "method" in raw:
         cls = iws.EnsembleResult
     elif is_validation_shape and "fit" not in kind:
-        # No element type was passed (a validation-only SimplePipeline), and
+        # The element's kind is missing or one this client doesn't know, and
         # ``parameter_values`` alone would otherwise claim this for the fit branch.
         cls = iws.ValidationResult
     elif "parameter_values" in raw or "fit" in kind:
@@ -439,6 +439,8 @@ class PipelineSubmissionResponse(ResourceLinks):
     project_id: str | None = None
     status: str
     error: str | None = None
+    #: Why the pipeline failed, e.g. ``"CONFIGURATION_ERROR"``; ``None`` otherwise.
+    error_code: str | None = None
     #: Server-derived, so the client never hard-codes the status taxonomy.
     is_terminal: bool
     is_failed: bool
@@ -1103,6 +1105,8 @@ class PipelineClient:
             If timeout is reached before the pipeline reaches a terminal state.
         IonworksError
             If the pipeline failed or was canceled and raise_on_failure is True.
+            Its ``error_code`` is ``"JOB_FAILED"``, and ``data["detail"]`` holds
+            the pipeline's ``job_error_code`` and ``job_error``.
         """
         deadline = time.time() + timeout
         pipeline = self.get(pipeline_id)
@@ -1131,6 +1135,12 @@ class PipelineClient:
             error_msg = f"Pipeline {pipeline_id} {pipeline.status}"
             if pipeline.error:
                 error_msg += f": {pipeline.error}"
-            raise IonworksError(error_msg)
+            raise _job_failed_error(
+                error_msg,
+                job_error_code=pipeline.error_code,
+                job_error=pipeline.error,
+                status=pipeline.status,
+                pipeline_id=pipeline_id,
+            )
 
         return pipeline

@@ -23,9 +23,15 @@ _NORMALIZATION_DESCRIPTION = (
     "(use 1), or a float value."
 )
 _NAN_VALUES_DESCRIPTION = (
-    "How to replace NaN values in the model output. ``'mean'`` uses the "
-    "mean of the non-NaN model values, ``'min'`` uses the minimum, and a "
-    "float uses that fixed value. Defaults to ``'mean'``."
+    "How to replace NaN values in the model output, such as those a solve that "
+    "fails partway leaves. Defaults to ``1e6``, a failure penalty: a partial "
+    "solve is scored as usual, but an evaluation with an output that is NaN "
+    "everywhere counts as failed, so a fit in which every evaluation has one "
+    "fails. An output weighted zero never reaches the cost, so is exempt. "
+    "``'mean'`` uses the mean of the non-NaN model values and ``'min'`` the "
+    "minimum, and each fails an evaluation that has none, whatever its weight; "
+    "``'raise'`` fails any evaluation with a NaN; any other float uses that fixed "
+    "value and never marks the evaluation failed."
 )
 _OBJECTIVE_WEIGHTS_DESCRIPTION = (
     "Mapping of objective name to weight. Objectives absent from the dict "
@@ -70,13 +76,20 @@ class ObjectiveFunction(BaseSchema):
         are weighted equally. Variables not listed in the dict get a
         weight of 1.
     nan_values : str or float, optional
-        How to replace NaN values in the model output.
+        How to replace NaN values in the model output, such as those a solve
+        that fails partway leaves.
 
             * ``"mean"``: use the mean of the non-NaN model values.
             * ``"min"``: use the minimum of the non-NaN model values.
+            * ``"raise"``: fail the evaluation outright.
             * float: use that fixed value.
 
-        Defaults to ``"mean"``.
+        Defaults to ``1e6``, a failure penalty: a partial solve is scored as
+        usual, but an evaluation with an output that is NaN everywhere counts as
+        failed, so a fit in which every evaluation has one fails. An output
+        weighted zero never reaches the cost, so is exempt. ``"mean"`` and
+        ``"min"`` fail such an evaluation whatever the weight, having no value to
+        fill with; any other float never marks the evaluation failed.
     calculation_structure : dict[str, list[str] or None], optional
         Explicit objective/variable scoping. Maps each objective name to the
         list of variable names to compute for it, or None to compute all of
@@ -513,9 +526,8 @@ class GaussianLogLikelihood(ObjectiveFunction):
           from the current inputs at evaluation time via
           ``set_current_inputs``).
     nan_values : str or float, optional
-        How to handle NaN values in model output. Options: a float constant
-        (default: 1e6), "mean", or "min". The default fills NaN with a large
-        penalty value to ensure solver failures produce high costs.
+        How to replace NaN values in the model output — see
+        :class:`ObjectiveFunction`.
 
     Notes
     -----

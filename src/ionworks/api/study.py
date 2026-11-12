@@ -7,7 +7,7 @@ simulations and measurements from studies.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from ._project_id import resolve_project_id
 from .models import (
@@ -79,8 +79,8 @@ class StudyClient:
         *,
         name: str | None = None,
         name_exact: str | None = None,
-        order_by: str | None = None,
-        order: str | None = None,
+        order_by: Literal["name", "created_at", "updated_at"] | None = None,
+        order: Literal["asc", "desc"] | None = None,
     ) -> PaginatedList[Study]:
         """List studies within a project.
 
@@ -97,10 +97,10 @@ class StudyClient:
             Case-insensitive substring match on study name.
         name_exact : str | None, optional
             Exact match on study name.
-        order_by : str | None, optional
-            Column to sort by.
-        order : str | None, optional
-            Sort direction: ``"asc"`` or ``"desc"``.
+        order_by : {"name", "created_at", "updated_at"} | None, optional
+            Column to sort by. Defaults to ``"created_at"``.
+        order : {"asc", "desc"} | None, optional
+            Sort direction. Defaults to ``"desc"``.
 
         Returns
         -------

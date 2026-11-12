@@ -38,6 +38,8 @@ class JobResponse(BaseModel):
     created_at: str
     updated_at: str
     error: str | None = None
+    #: Why the job failed, e.g. ``"SOLVER_ERROR"``; ``None`` otherwise.
+    error_code: str | None = None
     result: dict[str, Any] | None = None
     #: Server-derived flag: the job has reached a terminal state and will not
     #: transition further. Read from the wire so the client never needs to

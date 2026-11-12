@@ -38,7 +38,6 @@ class BaseResults:
         self._posterior_fetcher: Callable[[], dict | None] | None = None
         self._series: dict | None = None
         self._series_fetcher: Callable[[], dict | None] | None = None
-        self._no_plots_hint: str | None = None
 
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
@@ -101,16 +100,6 @@ class BaseResults:
         setattr(self, f"_{name}", fetched)
         setattr(self, f"_{name}_fetcher", None)
         return fetched
-
-    def explain_no_plots(self, message: str) -> None:
-        """Set what :meth:`plot_fit_results` says when no plots are stored.
-
-        Parameters
-        ----------
-        message : str
-            Replaces the default explanation.
-        """
-        self._no_plots_hint = message
 
     @property
     def overlay(self) -> dict | None:
@@ -262,8 +251,7 @@ class BaseResults:
             fig_axes[objective] = (fig, axes)
         if not fig_axes:
             raise ValueError(
-                self._no_plots_hint
-                or "No plots are stored for any objective on this result "
+                "No plots are stored for any objective on this result "
                 f"({len(self.overlay)} objective(s) in the overlay), so there is "
                 "nothing to draw. A fit stores its model-vs-data overlay only "
                 "when it validated its best-fit parameters; one that did not "

@@ -191,6 +191,19 @@ class XNESOptions(_AlgorithmOptions):
     """
 
 
+class BisectionOptions(_AlgorithmOptions):
+    """Options for ``AskTellOptimizer(method="Bisection")``."""
+
+    tolerance: float | None = Field(
+        default=None,
+        gt=0,
+        description=(
+            "Stop once the bracket around the feasibility boundary is narrower "
+            "than this fraction of the bounds' width. Defaults to 1e-4."
+        ),
+    )
+
+
 class PSOOptions(_AlgorithmOptions):
     """Options for ``AskTellOptimizer(method="PSO")``.
 
@@ -899,14 +912,14 @@ class AskTellOptimizer(_AskTellBase):
     """Ask/tell optimizer for population-based and simplex optimization.
 
     Supports CMAES, PSO, DifferentialEvolution, XNES, Nelder-Mead,
-    BayesianOptimization, SOBER, and TuRBO.
+    BayesianOptimization, SOBER, TuRBO, and Bisection.
 
     Parameters
     ----------
     method : str, optional
         Optimization method. Default is "CMAES". Must be one of:
         "CMAES", "Nelder-Mead", "PSO", "DifferentialEvolution", "XNES",
-        "BayesianOptimization", "SOBER", or "TuRBO".
+        "BayesianOptimization", "SOBER", "TuRBO", or "Bisection".
     log_to_screen : bool, optional
         Whether to print optimization progress. Default is False.
     sigma0 : float | np.ndarray, optional
@@ -996,7 +1009,8 @@ class AskTellOptimizer(_AskTellBase):
         description=(
             "Optimisation method. One of ``'CMAES'``, ``'Nelder-Mead'``, "
             "``'PSO'``, ``'DifferentialEvolution'``, ``'XNES'``, "
-            "``'BayesianOptimization'``, ``'SOBER'``, or ``'TuRBO'``. "
+            "``'BayesianOptimization'``, ``'SOBER'``, ``'TuRBO'``, or "
+            "``'Bisection'``. "
             "Default ``'CMAES'``. See the class Notes for guidance on "
             "choosing a method."
         ),
@@ -1010,6 +1024,7 @@ class AskTellOptimizer(_AskTellBase):
         | BayesianOptimizationOptions
         | SOBEROptions
         | TuRBOOptions
+        | BisectionOptions
         | None
     ) = Field(
         default=None,
@@ -1112,12 +1127,40 @@ _OPTIONS_BY_METHOD = {
     "BayesianOptimization": BayesianOptimizationOptions,
     "SOBER": SOBEROptions,
     "TuRBO": TuRBOOptions,
+    "Bisection": BisectionOptions,
     "Nelder-Mead": _AlgorithmOptions,
 }
 
 
 #: Deprecated alias — use ``AskTellOptimizer`` instead.
 PintsOptimizer = AskTellOptimizer
+
+
+class Bisection(_AskTellBase):
+    """Constrained minimization of one parameter by bisection on feasibility.
+
+    For an optimum on the feasibility boundary, e.g. the largest power held before
+    a voltage limit (minimize its negative). Feasibility must change once across
+    the parameter's bounds, which are required. With one bound feasible the
+    boundary is bisected and the result is its feasible side; with both feasible
+    the result is the bound with the lower objective; with neither there is none.
+
+    Convenience wrapper around ``AskTellOptimizer(method="Bisection")``; see
+    :class:`AskTellOptimizer` for the full list of accepted kwargs.
+
+    Examples
+    --------
+    >>> opt = iw.pipeline.parameter_estimators.Bisection(
+    ...     algorithm_options=iw.pipeline.parameter_estimators.BisectionOptions(
+    ...         tolerance=1e-5
+    ...     )
+    ... )
+    """
+
+    type: Literal["Bisection"] = "Bisection"
+    algorithm_options: BisectionOptions | None = Field(
+        default=None, description="Bisection-specific options (see BisectionOptions)."
+    )
 
 
 class PintsSampler(BaseSchema):
@@ -1582,6 +1625,7 @@ OptimizerUnion = Annotated[
     | BayesianOptimization
     | SOBER
     | TuRBO
+    | Bisection
     | AskTellOptimizer
     | Nested
     | ScipyDifferentialEvolution

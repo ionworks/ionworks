@@ -374,21 +374,23 @@ class ProtocolClient:
         description: str | None = None,
         parameters_schema: dict[str, Any] | None = None,
         source_protocol: str | None = None,
+        protocol_id: str | None = None,
         force_create: bool = False,
         protocol_group_id: str | None = None,
     ) -> Protocol:
-        """Save a protocol to a project.
+        """Save a protocol to a project, as a new protocol or a new version.
 
-        By default this is content-addressed: saving a protocol whose body
-        already exists in the project returns the existing row rather than a
-        duplicate, so re-running a script is safe. Pass ``force_create=True``
-        to always write a new row — useful for keeping two differently-named
-        copies of the same protocol.
+        Saved protocols are versioned. Without ``protocol_id``, content already
+        saved in the project returns that version, whatever its name, so
+        re-running a script is safe. New content becomes a new protocol named
+        ``name``, or the next version of the protocol already named ``name``.
+        With ``protocol_id`` the content is saved as the next version of that
+        protocol, returning an identical existing version of it instead.
 
         Parameters
         ----------
         name : str
-            Name for the protocol.
+            Name for a new protocol. Ignored when ``protocol_id`` is given.
         protocol : str or dict
             The protocol as UCP YAML text or an already-parsed dict. A string
             is sent as ``source_protocol`` too unless one is given explicitly,
@@ -404,23 +406,28 @@ class ProtocolClient:
         source_protocol : str | None, optional
             Original protocol text to record. Defaults to ``protocol`` when it
             is a string.
-        protocol_group_id : str | None, optional
-            Group in the same project to assign this protocol to. When content
-            already exists, supplying a group also assigns the existing row.
+        protocol_id : str | None, optional
+            ID of the versioned protocol (``Protocol.protocol_id``) to save this
+            as the next version of. Defaults to None, which creates a new
+            protocol.
         force_create : bool, optional
-            Write a new row even when an identical protocol already exists.
-            Defaults to ``False``.
+            Always create a separate protocol, named ``"<name> (2)"`` and so on
+            when ``name`` is taken. Ignored with ``protocol_id``. Defaults to
+            ``False``.
+        protocol_group_id : str | None, optional
+            Group in the same project to assign this version to. When the content is
+            already saved, supplying a group also assigns the existing version.
 
         Returns
         -------
         Protocol
-            The saved protocol.
+            The saved version, carrying ``protocol_id`` and ``version_no``.
 
         Raises
         ------
         IonworksError
-            409 when ``force_create`` is set and an identical protocol already
-            exists — the content-hash uniqueness rule cannot be bypassed.
+            409 when ``force_create`` or ``protocol_id`` is given and the content
+            is already saved as another protocol in the project.
         """
         project_id = resolve_project_id(self.client, project_id)
         config = _as_protocol_config(protocol)
@@ -440,6 +447,8 @@ class ProtocolClient:
             body["source_protocol"] = source_protocol
         if protocol_group_id is not None:
             body["protocol_group_id"] = protocol_group_id
+        if protocol_id is not None:
+            body["protocol_id"] = protocol_id
         return Protocol(**self.client.post(self._BASE, body))
 
     def create_or_get(
@@ -458,7 +467,7 @@ class ProtocolClient:
         Parameters
         ----------
         name : str
-            Name for the protocol, used only when creating.
+            Name for the protocol, used only when the content is new.
         protocol : str or dict
             The protocol as UCP YAML text or a parsed dict.
         project_id : str | None, optional
@@ -469,7 +478,7 @@ class ProtocolClient:
         Returns
         -------
         Protocol
-            The newly saved protocol, or the existing identical one.
+            The newly saved version, or the existing identical one.
         """
         return self.create(name, protocol, project_id, force_create=False, **kwargs)
 
@@ -515,12 +524,26 @@ class ProtocolClient:
         return Protocol(**self.client.patch(f"{self._BASE}/{protocol_id}", body))
 
     def delete(self, protocol_id: str) -> None:
-        """Delete a saved protocol.
+        """Delete an unversioned protocol template.
+
+        Saved protocol versions are permanent and cannot be deleted: simulations
+        and results refer to the exact version they ran, so removing one would
+        leave a gap in the protocol's history. Every protocol saved with
+        :meth:`create` or :meth:`create_or_get` is such a version, so this only
+        succeeds for templates that were never attached to a protocol, such as
+        unsaved previews.
 
         Parameters
         ----------
         protocol_id : str
-            Id of the protocol to delete.
+            Id of the template to delete.
+
+        Raises
+        ------
+        IonworksError
+            ``status_code=409`` (``error_code="CONFLICT"``) when ``protocol_id`` is
+            a saved protocol version; the message is the server's explanation.
+            ``status_code=404`` when no such template exists in your organization.
         """
         self.client.delete(f"{self._BASE}/{protocol_id}")
 
