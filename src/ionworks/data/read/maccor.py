@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import csv as csv_py
-from datetime import datetime
+from datetime import datetime, time
 from io import BytesIO
 from pathlib import Path
 import re
@@ -431,6 +431,52 @@ def _parse_barcode(barcode: str) -> dict[str, Any]:
     parsed["barcode_comment"] = remainder
     # Either part can come out empty; absent must mean absent, not empty.
     return {key: value for key, value in parsed.items() if value}
+
+
+#: Every header the reader maps to the wall-clock timestamp, folded as it folds
+#: them, so the first-row lookup accepts exactly what reading the data does.
+_DPT_COLUMNS = frozenset(
+    key for key, target in _MACCOR_CANONICAL_MAP.items() if target == "Timestamp"
+)
+#: Shared by the first-row start time and the Timestamp column, so both accept the
+#: same cells.
+_DPT_DATETIME_FORMATS = (
+    "%m/%d/%Y %H:%M:%S",
+    "%Y-%m-%d %H:%M:%S",
+    "%m/%d/%Y %I:%M:%S %p",
+    "%m/%d/%Y %H:%M",
+)
+_DPT_TIME_FORMATS = ("%H:%M:%S", "%I:%M:%S %p", "%H:%M")
+
+
+def _parse_dpt(value: str) -> datetime | time | None:
+    """A ``DPT`` cell as a naive datetime, a time of day, or None if unreadable."""
+    for fmt in _DPT_DATETIME_FORMATS:
+        try:
+            return datetime.strptime(value, fmt)
+        except ValueError:
+            continue
+    for fmt in _DPT_TIME_FORMATS:
+        try:
+            return datetime.strptime(value, fmt).time()
+        except ValueError:
+            continue
+    return None
+
+
+def _parse_date_of_test(header_text: str) -> tuple[datetime, bool] | None:
+    """The header's ``Date of Test`` and whether it is a bare date, or None."""
+    header_text = _flatten_header(header_text)
+    if "Date of Test:" not in header_text:
+        return None
+    # The date sits between "Date of Test:" and "Filename:".
+    date_str = header_text.split("Date of Test:")[1].split("Filename:")[0].strip()
+    for fmt in ["%d %B %Y, %I:%M:%S %p", "%m/%d/%Y"]:
+        try:
+            return datetime.strptime(date_str, fmt), fmt == "%m/%d/%Y"
+        except ValueError:
+            continue
+    return None
 
 
 def _parse_row_start_time(value: str, options: dict[str, str]) -> datetime | None:
@@ -877,8 +923,14 @@ class Maccor(BaseReader):
         # If numbers were read as strings (e.g., due to thousands separators), coerce to numeric
         data = self._coerce_numeric_columns(data)
 
-        # Parse Timestamp column and compute Time [s] if needed
-        data = self._parse_timestamp_column(data)
+        # Parse Timestamp column and compute Time [s] if needed. A time-only DPT
+        # takes its date from the header, as the start time does.
+        test_date = None
+        if "Timestamp" in data.columns and not is_excel:
+            test_date = _parse_date_of_test(self.read_header(filename, options))
+        data = self._parse_timestamp_column(
+            data, None if test_date is None else test_date[0]
+        )
 
         # Convert time to seconds
         if "Time [h]" in data.columns:
@@ -1032,7 +1084,9 @@ class Maccor(BaseReader):
         return data
 
     @staticmethod
-    def _parse_timestamp_column(data: pl.DataFrame) -> pl.DataFrame:
+    def _parse_timestamp_column(
+        data: pl.DataFrame, test_date: datetime | None = None
+    ) -> pl.DataFrame:
         """
         Parse Timestamp column and compute Time [s] if needed.
 
@@ -1040,6 +1094,10 @@ class Maccor(BaseReader):
         ----------
         data : pl.DataFrame
             Input dataframe with potential "Timestamp" column.
+        test_date : datetime, optional
+            The header's ``Date of Test``. A cell holding only a time of day is put on
+            this date, moving to the next day each time the clock goes back past
+            midnight. Without it such cells stay null.
 
         Returns
         -------
@@ -1049,24 +1107,32 @@ class Maccor(BaseReader):
         if "Timestamp" not in data.columns:
             return data
 
-        # Parse datetime with multiple format attempts
-        data = data.with_columns(
-            pl.coalesce(
-                # Try MM/DD/YYYY HH:MM:SS format (common for Maccor DPT)
-                pl.col("Timestamp").str.strptime(
-                    pl.Datetime, format="%m/%d/%Y %H:%M:%S", strict=False
-                ),
-                # Try YYYY-MM-DD HH:MM:SS format
-                pl.col("Timestamp").str.strptime(
-                    pl.Datetime, format="%Y-%m-%d %H:%M:%S", strict=False
-                ),
-                # Try MM/DD/YYYY HH:MM:SS AM/PM format
-                pl.col("Timestamp").str.strptime(
-                    pl.Datetime, format="%m/%d/%Y %I:%M:%S %p", strict=False
-                ),
+        raw = pl.col("Timestamp")
+        parsed = [
+            raw.str.strptime(pl.Datetime, format=fmt, strict=False)
+            for fmt in _DPT_DATETIME_FORMATS
+        ]
+        if test_date is not None:
+            time_of_day = pl.coalesce(
+                *(
+                    raw.str.strptime(pl.Time, format=fmt, strict=False)
+                    for fmt in _DPT_TIME_FORMATS
+                )
             )
-            .dt.replace_time_zone("UTC")
-            .alias("Timestamp")
+            # A time earlier than the last one read means the clock passed midnight.
+            days = (
+                (time_of_day < time_of_day.forward_fill().shift(1))
+                .fill_null(False)
+                .cum_sum()
+            )
+            midnight = datetime.combine(test_date.date(), time.min)
+            parsed.append(
+                pl.lit(midnight)
+                + pl.duration(nanoseconds=time_of_day.cast(pl.Int64))
+                + pl.duration(days=days)
+            )
+        data = data.with_columns(
+            pl.coalesce(*parsed).dt.replace_time_zone("UTC").alias("Timestamp")
         )
 
         # If we don't have a numeric "Time [s]" column, compute it from Timestamp
@@ -1572,36 +1638,72 @@ class Maccor(BaseReader):
             The start time of the Maccor file, or None if not found.
         """
         options = iwutil.check_and_combine_options(self.default_options, options)
-        return self._parse_start_time(self.read_header(filename, options), options)
+        return self._parse_start_time(
+            self.read_header(filename, options), options, filename
+        )
 
     @classmethod
     def _parse_start_time(
-        cls, header_text: str, options: dict[str, str]
+        cls,
+        header_text: str,
+        options: dict[str, str],
+        filename: str | Path | None = None,
     ) -> datetime | None:
         """Shared by read_start_time and read_metadata, so the header's date is
-        parsed one way rather than two."""
-        header_text = _flatten_header(header_text)
-        if "Date of Test:" not in header_text:
-            return None
-        # The date sits between "Date of Test:" and "Filename:".
-        date_str = header_text.split("Date of Test:")[1].split("Filename:")[0].strip()
+        parsed one way rather than two.
 
-        start_datetime = None
-        for fmt in ["%d %B %Y, %I:%M:%S %p", "%m/%d/%Y"]:
-            try:
-                if fmt == "%m/%d/%Y":
-                    # A bare date: assume midnight. Possibly unsafe for two
-                    # tests on the same day.
-                    date_str = date_str + " 00:00:00"
-                    fmt = "%m/%d/%Y %H:%M:%S"
-                start_datetime = datetime.strptime(date_str, fmt)
-                break
-            except ValueError:
-                continue
-        if start_datetime is None:
+        "Date of Test" is often a bare date. The first data row's timestamp then
+        supplies the time of day, so two tests started on one day do not both
+        start at midnight; with no readable first row, midnight remains.
+        """
+        test_date = _parse_date_of_test(header_text)
+        if test_date is None:
             return None
+        start_datetime, bare_date = test_date
+        if bare_date and filename is not None:
+            first = cls._first_row_timestamp(filename, options)
+            if isinstance(first, datetime):
+                start_datetime = first
+            elif isinstance(first, time):
+                start_datetime = datetime.combine(start_datetime.date(), first)
 
         return _localize(start_datetime, options)
+
+    @classmethod
+    def _first_row_timestamp(
+        cls, filename: str | Path, options: dict[str, str]
+    ) -> datetime | time | None:
+        """The first data row's ``DPT`` value: a full timestamp, a time of day, or None.
+
+        Exports write ``DPT`` either as ``MM/DD/YYYY HH:MM:SS`` or as the time of
+        day alone. Streamed, so only the lines up to the first data row are read.
+        """
+        try:
+            encoding, skiprows, sep, _, _, is_excel = cls._get_file_args(
+                filename, options
+            )
+        except ValueError:
+            return None
+        if is_excel:
+            return None
+        skipped = set(skiprows)
+        header_at = next(i for i in range(len(skipped) + 2) if i not in skipped)
+        columns: list[str] | None = None
+        with open(filename, encoding=encoding, newline="") as f:
+            # The csv module, as the data read does, so quoted values and
+            # delimiters inside quotes split the same way.
+            for i, row in enumerate(csv_py.reader(f, delimiter=sep)):
+                if i < header_at or i in skipped or not any(c.strip() for c in row):
+                    continue
+                cells = [c.strip() for c in row]
+                if columns is None:
+                    columns = [_canonical_header(c) for c in cells]
+                    continue
+                at = next((n for n, c in enumerate(columns) if c in _DPT_COLUMNS), None)
+                if at is None or at >= len(cells):
+                    return None
+                return _parse_dpt(cells[at])
+        return None
 
     def read_metadata(
         self,
@@ -1677,7 +1779,7 @@ class Maccor(BaseReader):
         row_started = parsed.pop("started", None)
         # One header read: reuse the text already loaded rather than going back
         # through read_start_time, which would re-read the file.
-        started = self._parse_start_time(header_text, options)
+        started = self._parse_start_time(header_text, options, filename)
         if started is None and row_started is not None:
             started = _parse_row_start_time(row_started, options)
         if started is not None:

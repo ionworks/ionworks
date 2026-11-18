@@ -318,7 +318,9 @@ class PlannedMeasurementClient:
         if start_after is not None:
             payload["start_after"] = start_after
         response_data = self.client.post(
-            f"{self._prefix(project_id)}/auto_schedule_proposal", payload
+            f"{self._prefix(project_id)}/auto_schedule_proposal",
+            payload,
+            read_only=True,
         )
         return AutoScheduleProposal(**response_data)
 

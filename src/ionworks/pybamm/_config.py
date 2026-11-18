@@ -2,7 +2,10 @@
 
 from dataclasses import dataclass
 import os
+import sys
 from typing import Any
+
+from ..api._project_id import resolve_env_project_id
 
 
 @dataclass
@@ -66,11 +69,30 @@ def configure(
 
 
 def get_client() -> Any:
-    """Return the configured client, building one from the environment if needed."""
-    if _settings.client is None:
-        from ..api import Client
+    """Return the configured client, building one from the environment if needed.
 
-        _settings.client = Client()
+    With no credential anywhere, this runs the same browser login as ``ionworks
+    login`` first, so a first remote solve signs the user in (or up) instead of
+    failing. CI, and machines that can neither open a browser nor ask at a terminal,
+    still fail fast.
+    """
+    if _settings.client is None:
+        from ..api import Client, NoCredentialsFoundError
+        from ..api.browser_login import can_log_in_unprompted, login
+
+        try:
+            _settings.client = Client()
+        except NoCredentialsFoundError:
+            if not can_log_in_unprompted():
+                raise
+            print(
+                "ionworks.pybamm solves on Ionworks, which needs an account. "
+                "Signing you in through your browser (set IONWORKS_PYBAMM_LOCAL=1 "
+                "to solve on this machine instead).",
+                file=sys.stderr,
+            )
+            login()
+            _settings.client = Client()
     return _settings.client
 
 
@@ -82,11 +104,16 @@ def get_project_id() -> str:
     RuntimeError
         If no project was configured and ``IONWORKS_PROJECT_ID`` is unset.
     """
-    project_id = _settings.project_id or os.environ.get("IONWORKS_PROJECT_ID")
+    # The env var is read on every solve, not just when the client is built, so a
+    # notebook can switch projects mid-session. The login's project comes last.
+    project_id = (
+        _settings.project_id or resolve_env_project_id() or get_client().project_id
+    )
     if not project_id:
         raise RuntimeError(
-            "No Ionworks project to run simulations in. Set IONWORKS_PROJECT_ID or "
-            "call ionworks.pybamm.configure(project_id=...)."
+            "No Ionworks project to run simulations in. Run `ionworks login` to pick "
+            "one, set IONWORKS_PROJECT_ID, or call "
+            "ionworks.pybamm.configure(project_id=...)."
         )
     return project_id
 

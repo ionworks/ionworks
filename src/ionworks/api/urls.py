@@ -285,7 +285,7 @@ class UrlsClient:
             case.
         """
         if parameterized_model_id is None:
-            simulation = self._client.simulation.get(simulation_id)
+            simulation = self._client.simulation.get(simulation_id, summary=True)
             parameterized_model_id = simulation.get("parameterized_model_id")
             if not parameterized_model_id:
                 raise ValueError(

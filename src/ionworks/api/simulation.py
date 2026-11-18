@@ -72,6 +72,9 @@ class QuickModelConfig(BaseModel):
 #: the ``"quick_model"`` key the batch endpoint expects.
 _QUICK_MODEL_KEYS = ("capacity", "chemistry", "resistance_pct", "cell_spec_id")
 
+#: The server's ``JobStatus.ACTIVE_STATUSES``.
+_RUNNING_STATUSES = frozenset({"pending", "processing", "waiting"})
+
 
 def _normalize_parameterized_model(parameterized_model: Any) -> Any:
     """Normalise a ``parameterized_model`` value into a backend-accepted shape.
@@ -971,6 +974,7 @@ class SimulationClient:
                 self.client.post(
                     "/simulations/statuses",
                     json_payload={"simulation_ids": chunk, "limit": len(chunk)},
+                    read_only=True,
                 )
             )
         return statuses
@@ -1061,31 +1065,94 @@ class SimulationClient:
         )
 
     def submit_batch(
-        self, simulations: list[Any], **kwargs: Any
+        self,
+        simulations: list[Any],
+        t_eval: Any = None,
+        *,
+        initial_soc: float,
+        inputs: dict[str, float] | list[dict[str, float]] | None = None,
+        solver: Any = None,
+        project_id: str | None = None,
+        timeout: float = 600,
+        poll_interval: float = 2,
     ) -> list[RemoteSolution]:
-        """Submit several ``pybamm.Simulation`` runs at once, for a sweep.
+        """Run several ``pybamm.Simulation`` runs as batch requests, for a sweep.
 
-        Submissions go out concurrently, and the server solves the runs in
-        parallel. List the variables you will read as each simulation's
-        ``output_variables``, so every run stores them rather than evaluating them
-        one run at a time on first read.
+        Runs differing only in ``inputs`` share one request, a condition each;
+        others get a request each. An input that sets the current changes the
+        protocol, so sweep rates with one ``pybamm.Experiment`` each. Every run is
+        validated before any is submitted. Put the variables you will read in each
+        simulation's ``output_variables``, so runs store them up front.
 
         Parameters
         ----------
         simulations : list of pybamm.Simulation
-            The runs.
-        **kwargs
-            Passed to :meth:`submit` for every run (``initial_soc`` is required).
+            The runs. The same simulation may appear more than once, with different
+            ``inputs``.
+        t_eval : array-like, optional
+            As in :meth:`submit`, for every run.
+        initial_soc : float
+            As in :meth:`submit`, for every run.
+        inputs : dict or list of dict, optional
+            Values for ``"[input]"`` parameters: one dict for every run, or a list
+            with one dict per simulation.
+        solver : pybamm.BaseSolver, optional
+            Replaces each simulation's solver, as in :meth:`submit`.
+        project_id : str, optional
+            Project to run in. Defaults to the client's project.
+        timeout : float, optional
+            Seconds each solution waits for its run. Defaults to 600.
+        poll_interval : float, optional
+            Seconds between status polls. Defaults to 2.
 
         Returns
         -------
         list[RemoteSolution]
-            One solution per simulation, in order.
+            One solution per simulation, in order, returned without waiting.
+
+        Raises
+        ------
+        ValueError
+            If ``inputs`` is a list whose length is not the number of simulations.
+        NotImplementedError
+            If any run uses something the server cannot run as described; nothing
+            is submitted then.
+
+        Examples
+        --------
+        >>> name = "Negative particle diffusivity [m2.s-1]"
+        >>> pv = pybamm.ParameterValues("Chen2020")
+        >>> pv[name] = "[input]"
+        >>> sim = pybamm.Simulation(pybamm.lithium_ion.SPM(), parameter_values=pv)
+        >>> solutions = client.simulation.submit_batch(
+        ...     [sim] * 3,
+        ...     [0, 3600],
+        ...     initial_soc=1,
+        ...     inputs=[{name: x} for x in (1e-14, 3.3e-14, 1e-13)],
+        ... )
         """
-        if not simulations:
-            return []
-        with ThreadPoolExecutor(max_workers=min(8, len(simulations))) as pool:
-            return list(pool.map(lambda sim: self.submit(sim, **kwargs), simulations))
+        from ._pybamm_submit import Run, submit_batch
+
+        if isinstance(inputs, list):
+            if len(inputs) != len(simulations):
+                raise ValueError(
+                    f"inputs has {len(inputs)} entries for {len(simulations)} "
+                    "simulations; give one dict per simulation, or a single dict "
+                    "for all of them."
+                )
+            per_run = inputs
+        else:
+            per_run = [inputs] * len(simulations)
+        return submit_batch(
+            self.client,
+            [
+                Run(simulation, t_eval, initial_soc, run_inputs, solver)
+                for simulation, run_inputs in zip(simulations, per_run, strict=True)
+            ],
+            project_id=project_id,
+            timeout=timeout,
+            poll_interval=poll_interval,
+        )
 
     def solution(
         self,
@@ -1166,7 +1233,8 @@ class SimulationClient:
             steps_fut = pool.submit(
                 self.client.request_raw, "GET", f"{base}/steps/download"
             )
-            sim_fut = pool.submit(self.get, simulation_id)
+            # Only metrics are read, and the summary has them.
+            sim_fut = pool.submit(self.get, simulation_id, summary=True)
             time_series = ensure_time_series_capacity_columns(
                 parquet_to_dataframe(ts_fut.result())
             )
@@ -1253,16 +1321,21 @@ class SimulationClient:
             for sim_id in simulation_ids:
                 if sim_id in completed or sim_id in failed:
                     continue
-                simulation = self.get(sim_id)
-                if (
-                    simulation.get("storage_folder")
-                    or simulation.get("simulation_data")  # Legacy fallback
-                ):
-                    completed[sim_id] = simulation
-                    continue
+                # The summary has the job's status and leaves out the parameters.
+                summary = self.get(sim_id, summary=True)
+                status = summary.get("status")
+                # No status means no job to ask (deleted, or an older server): only
+                # the full record can show results, as legacy simulation_data.
+                if summary.get("storage_folder") or status in ("completed", None):
+                    simulation = self.get(sim_id)
+                    if simulation.get("storage_folder") or simulation.get(
+                        "simulation_data"
+                    ):
+                        completed[sim_id] = simulation
+                        continue
 
-                job_id = simulation.get("job_id")
-                if job_id:
+                job_id = summary.get("job_id")
+                if job_id and status not in _RUNNING_STATUSES:
                     job = self.client.job.get(job_id)
                     if job.is_failed:
                         failed[sim_id] = job

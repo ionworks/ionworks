@@ -85,6 +85,14 @@ class MissingCredentialsError(AuthenticationError):
     """
 
 
+class NoCredentialsFoundError(MissingCredentialsError, ValueError):
+    """``Client()`` found no token, API key or saved login to use.
+
+    Raised before any request is sent. Run ``ionworks login``, or set
+    ``IONWORKS_API_KEY``. Also a ``ValueError``, which ``Client`` raised before.
+    """
+
+
 class InvalidTokenError(AuthenticationError):
     """A bearer token could not be decoded or lacked a user id (``INVALID_TOKEN``).
 

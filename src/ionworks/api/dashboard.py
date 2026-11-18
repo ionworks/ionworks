@@ -460,7 +460,9 @@ class DashboardClient:
                 for plot_id in plot_ids
             ]
         }
-        response_data = self.client.post(f"{self._prefix(project_id)}/figures", body)
+        response_data = self.client.post(
+            f"{self._prefix(project_id)}/figures", body, read_only=True
+        )
         return [FigureResult(**item) for item in response_data.get("figures", [])]
 
     def render_dashboard(
@@ -519,7 +521,9 @@ class DashboardClient:
             format at all (an unknown step op, a missing field).
         """
         body = {"config": config, "params": params or {}}
-        response_data = self.client.post(f"{self._prefix(project_id)}/dry-run", body)
+        response_data = self.client.post(
+            f"{self._prefix(project_id)}/dry-run", body, read_only=True
+        )
         return FigureResult(**response_data)
 
     # --- Authoring context --- #
@@ -618,7 +622,9 @@ class DashboardClient:
             ``error`` rather than failing the batch.
         """
         body = {"source": source, "ids": list(ids)}
-        response_data = self.client.post(f"{self._prefix(project_id)}/describe", body)
+        response_data = self.client.post(
+            f"{self._prefix(project_id)}/describe", body, read_only=True
+        )
         return list(response_data.get("items", []))
 
     def ideas(

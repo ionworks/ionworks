@@ -16,7 +16,7 @@ from urllib.parse import urljoin
 import pandas as pd
 import requests
 from requests.adapters import HTTPAdapter
-from urllib3.exceptions import ProtocolError
+from urllib3.exceptions import ProtocolError, ReadTimeoutError
 from urllib3.util.retry import Retry
 
 from ._project_id import resolve_env_project_id
@@ -26,12 +26,13 @@ from .cell_instance import CellInstanceClient
 from .cell_measurement import CellMeasurementClient
 from .cell_specification import CellSpecificationClient
 from .channel import ChannelClient
+from .credentials import DEFAULT_API_URL, load_credentials
 from .custom_model import ModelClient
 from .cycler import CyclerClient
 from .dashboard import DashboardClient
 from .ecm import ECMClient
 from .electrolyte import ElectrolyteClient
-from .errors import IonworksError, error_class_for
+from .errors import IonworksError, NoCredentialsFoundError, error_class_for
 from .job import JobClient
 from .lab import LabClient
 from .material import MaterialClient
@@ -59,6 +60,42 @@ logger = logging.getLogger(__name__)
 
 #: Payloads larger than this (bytes) are gzip-compressed before sending.
 _GZIP_THRESHOLD = 512 * 1024  # 512 KB
+
+_RETRIED_METHODS = ("GET", "DELETE")
+
+#: Gateway answers to a request the app may have run: 502 also means it died mid-request.
+_GATEWAY_STATUSES = (502, 504, 524)
+
+#: Least read timeout for a write, which is never resent: past the gateway's 60 s, so
+#: the gateway answers first.
+WRITE_TIMEOUT_S = 70
+
+_UNANSWERED_WRITE = (
+    "The server may still have applied it, so check before sending it again: "
+    "resending it can apply it twice."
+)
+
+
+def _is_write(method: str | None, read_only: bool = False) -> bool:
+    """Whether a request is a write, which the session never resends.
+
+    *read_only* marks a POST that changes nothing on the server (a validation, a
+    status lookup), so it is safe to send again and is treated as a read.
+    """
+    if read_only or method is None:
+        return False
+    return method.upper() not in _RETRIED_METHODS
+
+
+def _is_read_timeout(e: requests.exceptions.RequestException) -> bool:
+    """Whether *e* is a read timeout, including one while reading a response body.
+
+    ``requests`` raises ``ReadTimeout`` while waiting for the headers, but wraps
+    urllib3's ``ReadTimeoutError`` in a ``ConnectionError`` while reading the body.
+    """
+    if isinstance(e, requests.exceptions.ReadTimeout):
+        return True
+    return bool(e.args) and isinstance(e.args[0], ReadTimeoutError)
 
 
 def _json_default(obj: Any) -> Any:
@@ -126,6 +163,7 @@ class Client:
         max_retries: int | None = None,
         token: str | None = None,
         organization_id: str | None = None,
+        profile: str | None = None,
     ) -> None:
         """Initialize Ionworks client.
 
@@ -153,11 +191,15 @@ class Client:
             If not provided, uses IONWORKS_DATAFRAME_BACKEND env var
             (defaults to "polars").
         timeout : int | None
-            Request timeout in seconds. Defaults to 10 seconds if not provided.
+            Seconds to wait to connect, and for each response. Defaults to 10. A write
+            (POST or PATCH), which is never retried, waits at least
+            :data:`WRITE_TIMEOUT_S` (70) for its response; a POST that only reads,
+            such as a validation, keeps this timeout.
         max_retries : int | None
             Maximum number of retries for failed requests. Defaults to 5 if not
-            provided. Retries occur on connection errors, timeouts, and 5xx
-            server errors.
+            provided. Connection errors are retried for every request; timeouts and
+            5xx responses only for reads (GET, DELETE), since a write may already
+            have been applied.
         token : str | None
             Bearer token to authenticate with instead of an API key. Sent as an
             ``Authorization: Bearer`` header. Falls back to the
@@ -175,6 +217,12 @@ class Client:
             does); with an API key the organization is already fixed by the key
             and this can be left unset. When unset entirely, no header is sent
             and the backend resolves the organization from the credential.
+        profile : str | None
+            Login saved by ``ionworks login`` to fall back to when no credential
+            is passed or set in the environment. Defaults to the
+            ``IONWORKS_PROFILE`` env var, then ``"default"``. The saved API URL
+            and project apply only alongside the saved key, and the key is only
+            used for the API URL it was issued by.
         """
         # Set DataFrame backend (explicit param > env var > default "polars")
         if dataframe_backend is not None:
@@ -187,6 +235,10 @@ class Client:
         # short-lived tokens that must not displace a key passed by hand.
         env_token = os.getenv("IONWORKS_API_TOKEN")
         env_api_key = os.getenv("IONWORKS_API_KEY")
+        explicit_url = api_url or os.getenv("IONWORKS_API_URL")
+        stored = None
+        #: Where the credential came from: "argument", "environment" or "profile".
+        self.credential_source = "argument"
         if token or api_key:
             # At least one credential was passed explicitly: use only those, so
             # ambient env vars cannot outrank them.
@@ -195,13 +247,25 @@ class Client:
         else:
             self.token = env_token
             self.api_key = env_api_key
+            self.credential_source = "environment"
+            if not self.token and not self.api_key:
+                stored = load_credentials(profile, api_url=explicit_url)
+                if stored is not None:
+                    self.api_key = stored.api_key
+                    self.credential_source = "profile"
+                    logger.info(
+                        "Using the saved login for %s (%s)",
+                        stored.organization_name or stored.organization_id,
+                        stored.api_url,
+                    )
+        #: The saved login in use, when ``credential_source`` is "profile".
+        self.stored_credentials = stored
         if not self.token and not self.api_key:
-            raise ValueError(
-                "Authentication required: provide a token (argument or "
-                "IONWORKS_API_TOKEN env var) or an api_key (argument or "
-                "IONWORKS_API_KEY env var)"
+            raise NoCredentialsFoundError(
+                "Authentication required: run `ionworks login`, or provide a "
+                "token (argument or IONWORKS_API_TOKEN env var) or an api_key "
+                "(argument or IONWORKS_API_KEY env var)"
             )
-
         # Strip trailing slashes: endpoints are concatenated raw
         # (``f"{api_url}{endpoint}"``) and every endpoint already starts with
         # "/", so a base URL ending in "/" yields a doubled slash. Older
@@ -210,12 +274,18 @@ class Client:
         # distinct, unmatched path — a 404 with no redirect, indistinguishable
         # from a genuinely missing resource.
         self.api_url = (
-            api_url or os.getenv("IONWORKS_API_URL") or "https://api.ionworks.com"
+            explicit_url
+            or (stored.api_url if stored is not None else None)
+            or DEFAULT_API_URL
         ).rstrip("/")
 
-        # Resolve default project_id: explicit arg > IONWORKS_PROJECT_ID >
-        # deprecated PROJECT_ID (with warning). Unset is allowed.
-        self.project_id = project_id or resolve_env_project_id()
+        # The saved project only alongside the saved key: it belongs to that
+        # key's organization.
+        self.project_id = (
+            project_id
+            or resolve_env_project_id()
+            or (stored.project_id if stored is not None else None)
+        )
 
         # Optional active organization, sent as an X-Organization-Id header so
         # requests are scoped to that org. Needed when the auth principal (a
@@ -231,7 +301,6 @@ class Client:
             self.organization_id,
         )
 
-        # Configure timeout (default: 10 seconds)
         self.request_timeout = timeout if timeout is not None else 10
 
         # Configure retry strategy (default: maximum 5 retries)
@@ -243,7 +312,7 @@ class Client:
             total=max_retries_value,  # Maximum number of retries
             backoff_factor=0.3,  # Wait 0.3, 0.6, 1.2, 2.4, 4.8 seconds between retries
             status_forcelist=[500, 502, 503, 504],  # Retry on these HTTP status codes
-            allowed_methods=["GET", "DELETE"],  # gates read/status retries only
+            allowed_methods=list(_RETRIED_METHODS),  # gates read/status retries only
             raise_on_status=False,  # Don't raise exception, let it be handled below
         )
 
@@ -332,8 +401,18 @@ class Client:
             "https://docs.ionworks.com/build/parameterize/api#migrating-to-pipeline"
         )
 
-    def _raise_for_http_error(self, e: requests.exceptions.HTTPError, url: str) -> None:
-        """Extract error details from an HTTP error response and raise."""
+    def _raise_for_http_error(
+        self,
+        e: requests.exceptions.HTTPError,
+        url: str,
+        method: str | None = None,
+        read_only: bool = False,
+    ) -> None:
+        """Extract error details from an HTTP error response and raise.
+
+        A gateway's answer to a write (:data:`_GATEWAY_STATUSES`) says the server may
+        have applied it.
+        """
         correlation_id = e.response.headers.get("x-correlation-id")
         if correlation_id:
             print(f"x-correlation-id: {correlation_id}")
@@ -347,15 +426,34 @@ class Client:
                 error_detail = error_body.get("detail", str(e))
         except requests.exceptions.JSONDecodeError:
             error_detail = str(e)
+        if (
+            _is_write(method, read_only)
+            and error_code is None
+            and e.response.status_code in _GATEWAY_STATUSES
+            and isinstance(error_detail, str)
+        ):
+            error_detail = f"{error_detail.rstrip('.')}. {_UNANSWERED_WRITE}"
         # A named failure (expired vs. wrong API key) gets its own subclass so
         # callers need not string-match; unknown codes stay IonworksError.
         error_class = error_class_for(error_code)
         raise error_class(error_detail, status_code=e.response.status_code) from None
 
     def _raise_for_request_error(
-        self, e: requests.exceptions.RequestException, url: str
+        self,
+        e: requests.exceptions.RequestException,
+        url: str,
+        method: str | None = None,
+        read_only: bool = False,
     ) -> None:
-        """Extract error details from a general request exception and raise."""
+        """Extract error details from a general request exception and raise.
+
+        A write that timed out waiting for its response says the server may have
+        applied it.
+        """
+        if _is_write(method, read_only) and _is_read_timeout(e):
+            raise IonworksError(
+                f"No response to {method.upper()} {url} in time. {_UNANSWERED_WRITE}"
+            ) from None
         error_msg = f"Error during request to {url}"
         if hasattr(e, "response") and e.response is not None:
             error_msg += f" (status code: {e.response.status_code})"
@@ -368,14 +466,47 @@ class Client:
             error_msg += f": {e!s}"
         raise IonworksError(error_msg) from None
 
+    def _timeout_for(
+        self, method: str, read_only: bool = False
+    ) -> float | tuple[float | None, float | None] | None:
+        """Return the ``requests`` timeout for one request made with *method*.
+
+        Parameters
+        ----------
+        method : str
+            The request's HTTP method.
+        read_only : bool, optional
+            Whether the request changes nothing on the server, so a POST is timed as a
+            read. Defaults to False.
+
+        Returns
+        -------
+        float | tuple[float | None, float | None] | None
+            ``request_timeout`` for a read. For a write, its connect part, and its read
+            part raised to at least :data:`WRITE_TIMEOUT_S`. ``request_timeout`` may be
+            anything ``requests`` accepts: seconds, a ``(connect, read)`` tuple, or
+            ``None`` for no timeout, which stays ``None``.
+        """
+        timeout = self.request_timeout
+        if not _is_write(method, read_only):
+            return timeout
+        connect, read = timeout if isinstance(timeout, tuple) else (timeout, timeout)
+        return (connect, None if read is None else max(read, WRITE_TIMEOUT_S))
+
     def request(
-        self, method: str, endpoint: str, json_payload: dict[str, Any] | None = None
+        self,
+        method: str,
+        endpoint: str,
+        json_payload: dict[str, Any] | None = None,
+        *,
+        read_only: bool = False,
     ) -> Any:
         """Make a request to the Ionworks API with standardized error handling.
 
-        Requests use the configured timeout and will retry up to the configured
-        maximum number of times on connection errors, timeouts, and 5xx server
-        errors.
+        Requests use :meth:`_timeout_for`'s timeout. Connection errors are retried for
+        every method; timeouts and 5xx responses only for reads, since a write may
+        already have been applied. Pass ``read_only=True`` for a POST that changes
+        nothing, so it is timed and reported as a read.
         """
         url = f"{self.api_url}{endpoint}"
         try:
@@ -393,7 +524,10 @@ class Client:
                 else:
                     extra_kwargs["data"] = raw
             response = self.session.request(
-                method, url, timeout=self.request_timeout, **extra_kwargs
+                method,
+                url,
+                timeout=self._timeout_for(method, read_only),
+                **extra_kwargs,
             )
             response.raise_for_status()
 
@@ -409,9 +543,9 @@ class Client:
                 return response.json()
             return response
         except requests.exceptions.HTTPError as e:
-            self._raise_for_http_error(e, url)
+            self._raise_for_http_error(e, url, method, read_only)
         except requests.exceptions.RequestException as e:
-            self._raise_for_request_error(e, url)
+            self._raise_for_request_error(e, url, method, read_only)
 
     def request_raw(
         self,
@@ -496,15 +630,26 @@ class Client:
         """Make a GET request using the request helper."""
         return self.request("GET", endpoint)
 
-    def post(self, endpoint: str, json_payload: dict[str, Any]) -> Any:
-        """Make a POST request using the request helper."""
-        return self.request("POST", endpoint, json_payload=json_payload)
+    def post(
+        self, endpoint: str, json_payload: dict[str, Any], *, read_only: bool = False
+    ) -> Any:
+        """Make a POST request using the request helper.
+
+        Pass ``read_only=True`` when the endpoint changes nothing on the server (a
+        validation, a status lookup), so it keeps the read timeout and a timeout does
+        not warn that it may have applied.
+        """
+        return self.request(
+            "POST", endpoint, json_payload=json_payload, read_only=read_only
+        )
 
     def post_multipart(
         self,
         endpoint: str,
         files: dict[str, Any] | None = None,
         params: dict[str, Any] | None = None,
+        *,
+        read_only: bool = False,
     ) -> Any:
         """POST to ``endpoint`` with optional multipart files and query params.
 
@@ -522,6 +667,9 @@ class Client:
             for endpoints that take only query-string params.
         params : dict[str, Any] | None, optional
             Query string parameters.
+        read_only : bool, optional
+            Whether the endpoint changes nothing on the server, such as a parse, so a
+            timeout does not warn that it may have applied. Defaults to False.
 
         Returns
         -------
@@ -551,9 +699,9 @@ class Client:
                 return response.json()
             return response
         except requests.exceptions.HTTPError as e:
-            self._raise_for_http_error(e, url)
+            self._raise_for_http_error(e, url, "POST", read_only)
         except requests.exceptions.RequestException as e:
-            self._raise_for_request_error(e, url)
+            self._raise_for_request_error(e, url, "POST", read_only)
 
     def patch(self, endpoint: str, json_payload: dict[str, Any]) -> Any:
         """Make a PATCH request using the request helper."""
@@ -607,7 +755,7 @@ class Client:
                 headers={"Content-Type": None},
                 data=data,
                 files=files,
-                timeout=self.request_timeout,
+                timeout=self._timeout_for(method),
             )
             response.raise_for_status()
             if (
@@ -617,9 +765,9 @@ class Client:
                 return response.json()
             return response
         except requests.exceptions.HTTPError as e:
-            self._raise_for_http_error(e, url)
+            self._raise_for_http_error(e, url, method)
         except requests.exceptions.RequestException as e:
-            self._raise_for_request_error(e, url)
+            self._raise_for_request_error(e, url, method)
 
     def health_check(self) -> dict[str, Any]:
         """Check the health of the Ionworks API.
@@ -875,5 +1023,5 @@ class Client:
         }
         return cast(
             dict[str, Any],
-            self.post("/discovery/pybamm_models/validate", body),
+            self.post("/discovery/pybamm_models/validate", body, read_only=True),
         )

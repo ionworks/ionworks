@@ -573,6 +573,7 @@ class ProtocolClient:
                 response = self.client.post_multipart(
                     "/protocols/parse",
                     files={"file": (path.name, handle, "application/octet-stream")},
+                    read_only=True,
                 )
         else:
             filename = getattr(file, "name", "protocol")
@@ -585,6 +586,7 @@ class ProtocolClient:
                         "application/octet-stream",
                     )
                 },
+                read_only=True,
             )
         return ParsedProtocol(**response)
 
@@ -604,7 +606,9 @@ class ProtocolClient:
             Validation result with ``valid`` (bool) and optionally ``error``
             (str) keys.
         """
-        return self.client.post("/protocols/validate", {"protocol": protocol})
+        return self.client.post(
+            "/protocols/validate", {"protocol": protocol}, read_only=True
+        )
 
     def find_input_references(self, protocol: str) -> list[str]:
         """Find input references (external parameter placeholders) in a protocol.
@@ -619,7 +623,9 @@ class ProtocolClient:
         list[str]
             List of input reference names found in the protocol.
         """
-        return self.client.post("/protocols/input_references", {"protocol": protocol})
+        return self.client.post(
+            "/protocols/input_references", {"protocol": protocol}, read_only=True
+        )
 
     # --- Export ------------------------------------------------------------
 
@@ -679,7 +685,7 @@ class ProtocolClient:
             body["nominal_capacity_ah"] = nominal_capacity_ah
         if verify:
             body["verify"] = True
-        response = self.client.post("/protocols/convert", body)
+        response = self.client.post("/protocols/convert", body, read_only=True)
         primary = response["primary"]
         return ConvertResult(
             target=response["target"],

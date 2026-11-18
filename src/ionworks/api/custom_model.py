@@ -552,7 +552,9 @@ class ModelClient:
             "name": name,
             "options": options or {},
         }
-        response_data = self.client.post("/discovery/ionworks_models/serialize", body)
+        response_data = self.client.post(
+            "/discovery/ionworks_models/serialize", body, read_only=True
+        )
         if not isinstance(response_data, dict):
             raise IonworksError(
                 "Unexpected non-JSON response from /discovery/ionworks_models/serialize"

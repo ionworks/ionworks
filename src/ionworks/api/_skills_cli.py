@@ -29,6 +29,10 @@ import shutil
 import sys
 import zipfile
 
+from ._auth_cli import add_auth_commands
+from .browser_login import LoginError
+from .credentials import DEFAULT_API_URL, load_credentials, normalize_api_url
+
 __all__ = ["main"]
 
 #: Where each agent reads skills from, relative to the project root or to the
@@ -53,8 +57,6 @@ _AGENT_ROOT_DIRS: dict[str, str] = {
 #: this tool put there, instead of inferring it from the new release.
 _MANIFEST_NAME = ".ionworks-skills.json"
 
-_DEFAULT_API_URL = "https://api.ionworks.com"
-
 
 class SkillsCliError(Exception):
     """A user-facing failure: reported as a message, not a traceback."""
@@ -68,18 +70,26 @@ class Target:
     path: Path
 
 
-def _api_url() -> str:
-    return (os.getenv("IONWORKS_API_URL") or _DEFAULT_API_URL).rstrip("/")
+def _connection() -> tuple[str, str]:
+    """Return the API URL and key to use, resolved together.
 
-
-def _api_key() -> str:
+    The saved URL only travels with the saved key, as in ``Client``: an
+    exported key is never sent to the deployment a saved login points at.
+    """
+    env_url = os.getenv("IONWORKS_API_URL")
     key = os.getenv("IONWORKS_API_KEY")
+    url = env_url
+    if not key:
+        stored = load_credentials(api_url=env_url)
+        if stored is not None:
+            key, url = stored.api_key, env_url or stored.api_url
     if not key:
         raise SkillsCliError(
-            "IONWORKS_API_KEY is not set. Create a key on your Ionworks Account "
-            "page, then export it:\n\n    export IONWORKS_API_KEY='iw_...'"
+            "Not logged in. Run `ionworks login`, or create a key on your "
+            "Ionworks Account page and export it:\n\n"
+            "    export IONWORKS_API_KEY='iw_...'"
         )
-    return key
+    return normalize_api_url(url or DEFAULT_API_URL), key
 
 
 def detect_agents(root: Path) -> list[str]:
@@ -304,7 +314,7 @@ def _bundle_version(*, api_url: str, api_key: str) -> str | None:
 
 
 def _run_install(args: argparse.Namespace) -> int:
-    api_url, api_key = _api_url(), _api_key()
+    api_url, api_key = _connection()
     targets = resolve_targets(
         args.agent,
         global_scope=args.global_scope,
@@ -359,6 +369,7 @@ def _build_parser() -> argparse.ArgumentParser:
         description="Ionworks command line tools.",
     )
     sub = parser.add_subparsers(dest="group", required=True)
+    add_auth_commands(sub)
 
     skills = sub.add_parser("skills", help="Manage the Ionworks Agentic Toolkit.")
     skills_sub = skills.add_subparsers(dest="command", required=True)
@@ -429,7 +440,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except SkillsCliError as exc:
+    except (SkillsCliError, LoginError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

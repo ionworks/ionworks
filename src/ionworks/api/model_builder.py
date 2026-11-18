@@ -255,6 +255,7 @@ class ModelBuilderClient:
         response = self.client.post(
             f"/model_builders/{model_builder_id}/check",
             {"cell_spec_id": cell_spec_id},
+            read_only=True,
         )
         return ReadinessReport(**response)
 
@@ -348,6 +349,7 @@ class ModelBuilderClient:
                 "config": _config_dict(config),
                 "cell_spec_id": cell_spec_id,
             },
+            read_only=True,
         )
 
     def preview_mapping(
@@ -381,6 +383,7 @@ class ModelBuilderClient:
         return self.client.post(
             "/model_builders/preview_mapping",
             {"cell_spec_id": cell_spec_id, "mapping": mapping},
+            read_only=True,
         )
 
     def calculations_producing(self, parameter: str) -> list[dict[str, Any]]:

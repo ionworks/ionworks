@@ -32,6 +32,7 @@ from .errors import (
     IonworksError,
     MeasurementProcessingError,
     MissingCredentialsError,
+    NoCredentialsFoundError,
 )
 from .models import (
     KNOWN_ANALYSIS_TYPES,
@@ -142,6 +143,7 @@ __all__ = [
     "IonworksError",
     "MeasurementProcessingError",
     "MissingCredentialsError",
+    "NoCredentialsFoundError",
     "LabChannel",
     "LabCycler",
     "LabMeasurementSummary",

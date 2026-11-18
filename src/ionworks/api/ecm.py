@@ -477,7 +477,9 @@ class ECMClient:
         try:
             return cast(
                 dict[str, Any],
-                self.client.post_multipart("/ecm/detect-and-read", files=files),
+                self.client.post_multipart(
+                    "/ecm/detect-and-read", files=files, read_only=True
+                ),
             )
         finally:
             if opened is not None:
@@ -677,5 +679,5 @@ class ECMClient:
             )
             body["fit_results"] = fr.to_api_payload()
 
-        response = self.client.post("/ecm/validate", json_payload=body)
+        response = self.client.post("/ecm/validate", json_payload=body, read_only=True)
         return ValidationResults(**response)

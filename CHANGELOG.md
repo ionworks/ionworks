@@ -12,6 +12,28 @@ Release notes for the packages `ionworks` replaces are kept in the docs:
 
 <!-- New release sections are prepended below by the release-packages skill. -->
 
+## [0.3.0] - 2026-11-18
+
+### Breaking changes
+- With no key or token set, `Client()` now uses the login saved by `ionworks login` instead of raising; `client.credential_source` says which was used (#2581)
+
+### Added
+- `ionworks login` signs in through the browser (or `--no-browser` to paste a code) and saves a per-machine API key in the OS keychain, falling back to a 0600 file; `ionworks logout` revokes it and `ionworks whoami` shows the saved login (#2581)
+- `sim.solve(t_eval, inputs=[{...}, ...], initial_soc=...)` in `ionworks.pybamm` returns one solution per inputs dict, sent as one batch request (#2792)
+- `ionworks.pybamm.BatchStudy` takes `pybamm.BatchStudy`'s arguments, submits every run at once, and overlays them with `plot()` (#2792)
+- `client.simulation.submit_batch` sends runs sharing a model, parameters and protocol as one batch request, and takes a list of `inputs` (#2792)
+
+### Changed
+- `ionworks.pybamm` solves in the project chosen at `ionworks login` when `IONWORKS_PROJECT_ID` is unset, and a first remote solve with no credentials opens the same browser login instead of failing, outside CI (#2865)
+- `ionworks login` waits 15 minutes for the browser (was 5), so a new user can sign up and confirm their email first; the page it shows afterwards now matches the web app (#2865)
+- Waiting for a simulation polls its summary instead of the full record plus its job, and `get_result` and `urls.simulation` read the summary too, so a `ionworks.pybamm` solve no longer downloads the resolved parameters on every poll (#2876)
+- POST and PATCH wait at least 70 s for a response (was 10 s), so a sweep of about 90 simulations no longer times out; an unanswered write says it may have applied. Read-only POSTs keep 10 s (#2888)
+- `DataFit` docs state that `priors` add regularizer terms only; every parameter to fit must be listed in `parameters` (#2735)
+
+### Fixed
+- Reading a variable a `RemoteSolution` did not store no longer fails with "still not available" just after it is evaluated (#2792)
+- A Maccor export's start time takes its time of day from the first data row, not midnight (#2723)
+
 ## [0.2.0] - 2026-11-12
 
 ### Breaking changes

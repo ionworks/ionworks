@@ -210,10 +210,10 @@ class DataFit(BaseSchema):
         How to spread the multistart guesses across the parameter
         space (``LatinHypercube`` by default).
     priors : Prior or list[Prior] or dict or None, optional
-        What you already believe about the parameter values. Acts as
-        a regulariser on the fit. May be supplied alone (the prior
-        names become the fit parameters) or alongside ``parameters``
-        (priors regularise the listed fit parameters).
+        What you already believe about the parameter values. Each prior
+        adds a regulariser term on the parameter it names to the fit's
+        cost. Priors add no fit parameters: list every parameter to fit
+        in ``parameters``.
     options : DataFitOptions or dict or None, optional
         Runtime options for the fit — ``seed``, ``low_memory``,
         ``max_iterations``, ``maxtime``, ``validate``, and
@@ -340,11 +340,9 @@ class DataFit(BaseSchema):
     priors: _PriorLike | list[_PriorLike] | None = Field(
         default=None,
         description=(
-            "Prior or list of priors used as regularizers for the fit. When "
-            "``priors`` is set without ``parameters``, the parameters being "
-            "fitted are inferred from the prior names. When set alongside "
-            "``parameters``, the priors act as regularizers on the listed "
-            "fit parameters."
+            "Prior or list of priors used as regularizers for the fit, each "
+            "adding a term on the parameter it names to the fit's cost. Priors "
+            "add no fit parameters; those come from ``parameters`` alone."
         ),
     )
     options: DataFitOptions | None = Field(
