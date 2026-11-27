@@ -1,6 +1,5 @@
 """Schemas for objectives."""
 
-from collections.abc import Callable
 from typing import Annotated, Any, Literal
 
 from pydantic import Field, WrapValidator, field_validator, model_validator
@@ -77,6 +76,22 @@ def _reject_interactive_preprocessing(options: dict | None) -> dict | None:
     return options
 
 
+def _unavailable(name: str):
+    """Build a validator that rejects every construction of objective ``name``.
+
+    It runs before field validation, so a Python call and a stored config both
+    fail with this message rather than a field error.
+    """
+
+    def reject(cls, data):  # noqa: ANN001, ANN202
+        raise ValueError(
+            f"The {name} objective is not available through ionworks.pipeline. "
+            "Fit the measured voltage with CurrentDriven instead."
+        )
+
+    return classmethod(reject)
+
+
 class _ObjectiveOptions(BaseSchema):
     """Base for an objective's typed ``options`` bag.
 
@@ -103,12 +118,6 @@ _OBJ_VARS_DESC = "Model output variables compared against the data."
 _GITT_DESC = "Whether the data is a GITT/pulse measurement."
 
 
-class ResistanceOptions(_ObjectiveOptions):
-    """Options for a :class:`Resistance` objective."""
-
-    model: Any | None = Field(default=None, description=_MODEL_DESC)  # noqa: ANN401
-
-
 class EISOptions(_ObjectiveOptions):
     """Options for an :class:`EIS` objective."""
 
@@ -122,7 +131,7 @@ class EISOptions(_ObjectiveOptions):
             "Keyword arguments forwarded to ``pybamm.EISSimulation``. Only "
             "mesh/discretisation kwargs (var_pts, submesh_types, geometry, "
             "spatial_methods) are applied; time-domain-only keys are ignored, so a "
-            "simulation_kwargs dict shared with a CurrentDriven/Pulse objective is "
+            "simulation_kwargs dict shared with a CurrentDriven objective is "
             "accepted."
         ),
     )
@@ -186,41 +195,6 @@ class CurrentDrivenOptions(_ObjectiveOptions):
             "Relative tolerance for the data interpolant. Defaults to the solver's "
             "rtol if a solver is supplied, else 1e-4."
         ),
-    )
-    interpolant_lossless: bool = Field(
-        default=False, description="Use a lossless (non-decimating) interpolant."
-    )
-
-
-class PulseOptions(_ObjectiveOptions):
-    """Options for a :class:`Pulse` objective."""
-
-    # ``objective variables`` is a live callable (local only), dropped from
-    # to_config like the model callable options.
-    _exclude_fields: set = {"objective_variables"}
-
-    model: Any | None = Field(default=None, description=_MODEL_DESC)  # noqa: ANN401
-    parameterized_model_id: str | None = Field(
-        default=None, description=_PARAM_MODEL_ID_DESC
-    )
-    simulation_kwargs: dict[str, Any] | None = Field(
-        default=None, description=_SIM_KWARGS_DESC
-    )
-    objective_variables: Callable | None = Field(
-        default=None,
-        alias="objective variables",
-        description=(
-            "Callable returning the model output variables to compare. A live "
-            "callable used locally only; dropped from to_config. Defaults to "
-            "voltage_objective_variables; other named callables: overpotential_/"
-            "resistances_/ici_features_/gitt_features_objective_variables."
-        ),
-    )
-    interpolant_atol: float | None = Field(
-        default=None, description="Absolute tolerance for the data interpolant."
-    )
-    interpolant_rtol: float | None = Field(
-        default=None, description="Relative tolerance for the data interpolant."
     )
     interpolant_lossless: bool = Field(
         default=False, description="Use a lossless (non-decimating) interpolant."
@@ -361,6 +335,15 @@ class ElectrodeBalancingOptions(_ObjectiveOptions):
         default=None,
         alias="dQdU cutoff",
         description="dQ/dU cutoff for the fit window.",
+    )
+    voltage_limits: tuple[float, float] | None = Field(
+        default=None,
+        alias="voltage limits",
+        description=(
+            "Voltage window fitted over. Points outside it (e.g. relaxation after a "
+            "rest, polarisation at a cut-off, the end-of-discharge knee) are dropped "
+            "without shifting the capacity origin. Defaults to all the data."
+        ),
     )
     direction: Literal["charge", "discharge"] | None = Field(
         default=None, description="Full-cell OCV direction assumed."
@@ -512,7 +495,7 @@ class MSMRFullCellOptions(_ObjectiveOptions):
 class BaseObjective(BaseSchema):
     """Shared base for every objective. Not used directly.
 
-    Concrete subclasses (``Pulse``, ``EIS``, ``CycleAgeing``, ``MSMRHalfCell``,
+    Concrete subclasses (``CurrentDriven``, ``EIS``, ``CycleAgeing``, ``MSMRHalfCell``,
     ``DesignObjective``, …) inherit from here. An objective tells the
     pipeline *what* to fit (or optimize) and *which data* to compare
     against — pick a concrete subclass that matches your experiment.
@@ -591,7 +574,7 @@ class FittingObjective(BaseObjective):
 
     On top of ``BaseObjective`` this adds ``data_input`` — the experimental
     data the model is compared against. Pick a concrete subclass that
-    matches your experiment (``Pulse``, ``EIS``, ``OCPHalfCell``,
+    matches your experiment (``CurrentDriven``, ``EIS``, ``OCPHalfCell``,
     ``CycleAgeing``, …).
 
     Parameters
@@ -669,7 +652,7 @@ class SimulationObjective(FittingObjective):
     """Shared base for objectives that run a pybamm simulation and compare
     the output to measured data.
 
-    Subclasses such as ``Pulse``, ``CurrentDriven``, ``CalendarAgeing``,
+    Subclasses such as ``CurrentDriven``, ``CalendarAgeing``,
     ``CycleAgeing``, and ``EIS`` inherit from here. The arguments are the same as
     ``FittingObjective`` — pick a concrete subclass that matches your
     experiment.
@@ -1385,93 +1368,28 @@ class Objective(FittingObjective):
     pass
 
 
-class Pulse(SimulationObjective):
-    """Fit a model against pulse experiments — GITT, HPPC, ICI, and similar.
+class Pulse(BaseObjective):
+    """Not available through ``ionworks.pipeline``: constructing one raises.
 
-    By default the fit compares simulated voltage against measured voltage,
-    but you can swap in a different ``objective variables`` function to
-    compare overpotentials, resistances, or ICI/GITT features instead.
-
-    Parameters
-    ----------
-    data_input : DataLoader, DataFrame, str, or dict
-        The pulse data — see :class:`FittingObjective`.
-    options : PulseOptions or dict, optional
-        See :class:`PulseOptions` for the available keys.
-    callbacks, constraints, penalties, parameters
-        Shared with :class:`BaseObjective`.
-
-    Examples
-    --------
-    >>> obj = iw.pipeline.objectives.Pulse(
-    ...     data_input="path/to/gitt.csv", options={"model": "SPM"}
-    ... )
-    >>> # slot into a DataFit (parameters omitted for brevity)"""
+    To fit a pulse experiment's voltage trace, use :class:`CurrentDriven`, which
+    drives the model with the measured current.
+    """
 
     type: Literal["Pulse"] = Field(default="Pulse", exclude=True)
     _emit_type = False
-
-    data_input: MeasurementInput = Field(
-        ..., alias="data", description=_DATA_INPUT_DESCRIPTION
-    )
-    options: PulseOptions | None = Field(
-        default=None,
-        description="Pulse objective options. See :class:`PulseOptions`.",
-    )
-    _validate_options = field_validator("options", mode="before")(
-        _reject_interactive_preprocessing
-    )
-    callbacks: Any | None = Field(default=None, description=_CALLBACKS_DESCRIPTION)  # noqa: ANN401
-    constraints: list[Constraint] | None = Field(
-        default=None, description=_CONSTRAINTS_DESCRIPTION
-    )
-    penalties: list[Penalty] | None = Field(
-        default=None, description=_PENALTIES_DESCRIPTION
-    )
-    parameters: ParameterValuesLike | None = Field(
-        default=None, description=_PARAMETERS_DESCRIPTION
-    )
+    _unavailable = model_validator(mode="before")(_unavailable("Pulse"))
 
 
-class Resistance(FittingObjective):
-    """Fit a cell-resistance curve against measured resistance vs SOC.
+class Resistance(BaseObjective):
+    """Not available through ``ionworks.pipeline``: constructing one raises.
 
-    Parameters
-    ----------
-    data_input : DataLoader, DataFrame, str, or dict
-        Resistance data — see :class:`FittingObjective`. Must contain
-        columns ``"SOC"`` and ``"Resistance [Ohm]"``, plus any extra
-        columns the resistance model needs.
-    options : ResistanceOptions or dict, optional
-        See :class:`ResistanceOptions` for the available keys.
-    callbacks, constraints, penalties, parameters
-        Shared with :class:`BaseObjective`.
-
-    Examples
-    --------
-    >>> obj = iw.pipeline.objectives.Resistance(data_input="path/to/resistance.csv")
-    >>> # slot into a DataFit (parameters omitted for brevity)"""
+    To fit resistance, fit the pulse voltage it is read from with
+    :class:`CurrentDriven`.
+    """
 
     type: Literal["Resistance"] = Field(default="Resistance", exclude=True)
     _emit_type = False
-
-    data_input: MeasurementInput = Field(
-        ..., alias="data", description=_DATA_INPUT_DESCRIPTION
-    )
-    options: ResistanceOptions | None = Field(
-        default=None,
-        description="Resistance objective options.",
-    )
-    callbacks: Any | None = Field(default=None, description=_CALLBACKS_DESCRIPTION)  # noqa: ANN401
-    constraints: list[Constraint] | None = Field(
-        default=None, description=_CONSTRAINTS_DESCRIPTION
-    )
-    penalties: list[Penalty] | None = Field(
-        default=None, description=_PENALTIES_DESCRIPTION
-    )
-    parameters: ParameterValuesLike | None = Field(
-        default=None, description=_PARAMETERS_DESCRIPTION
-    )
+    _unavailable = model_validator(mode="before")(_unavailable("Resistance"))
 
 
 def _normalize_objective_shape(data: dict) -> dict:

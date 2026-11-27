@@ -75,6 +75,15 @@ _QUICK_MODEL_KEYS = ("capacity", "chemistry", "resistance_pct", "cell_spec_id")
 #: The server's ``JobStatus.ACTIVE_STATUSES``.
 _RUNNING_STATUSES = frozenset({"pending", "processing", "waiting"})
 
+#: Simulation record fields that point at stored results: the storage folder, the
+#: newer layout's storage prefix, or results kept inline on runs that predate both.
+_RESULT_FIELDS = ("storage_folder", "storage_prefix", "simulation_data")
+
+
+def _has_results(record: dict[str, Any]) -> bool:
+    """Whether a simulation record points at stored results."""
+    return any(record.get(field) for field in _RESULT_FIELDS)
+
 
 def _normalize_parameterized_model(parameterized_model: Any) -> Any:
     """Normalise a ``parameterized_model`` value into a backend-accepted shape.
@@ -519,8 +528,13 @@ def expected_doe_simulation_count(doe: DesignParametersDOE) -> int:
     return doe.count or 1
 
 
-#: The most ids ``POST /simulations/statuses`` returns per request.
-_STATUSES_PAGE_SIZE = 1000
+#: Ids per ``POST /simulations/statuses`` request: few enough for the server to look
+#: up in one query.
+_STATUSES_PAGE_SIZE = 100
+
+#: Requests in flight at once while polling a batch. One at a time, a poll of a
+#: large sweep outlasted the wait between polls.
+_POLL_WORKERS = 8
 
 
 def _describe_config_errors(error: ValidationError, prefix: tuple = ()) -> str:
@@ -945,8 +959,10 @@ class SimulationClient:
         """
         self.client.delete(f"/simulations/{simulation_id}")
 
-    def get_statuses(self, simulation_ids: list[str]) -> list[dict[str, Any]]:
-        """Get the job status of many simulations in one lightweight request.
+    def get_statuses(
+        self, simulation_ids: list[str], *, deadline: float | None = None
+    ) -> list[dict[str, Any]]:
+        """Get the job status of many simulations, in one request per 100 ids.
 
         Much cheaper than calling :meth:`get` per simulation when polling a
         batch: only the status of each simulation's job is returned, not the
@@ -956,6 +972,11 @@ class SimulationClient:
         ----------
         simulation_ids : list[str]
             Ids of the simulations to check.
+        deadline : float | None, optional
+            ``time.monotonic()`` value no retry may outlast, for a caller that must
+            answer by then. A request that fails with a 5xx or read timeout is sent
+            again only before it, and timed to end by it. Defaults to None, for the
+            client's usual retries.
 
         Returns
         -------
@@ -967,26 +988,35 @@ class SimulationClient:
             (``pending``, ``waiting``, ``processing``, ``completed``,
             ``failed`` or ``canceled``).
         """
-        statuses: list[dict[str, Any]] = []
-        for start in range(0, len(simulation_ids), _STATUSES_PAGE_SIZE):
-            chunk = simulation_ids[start : start + _STATUSES_PAGE_SIZE]
-            statuses.extend(
-                self.client.post(
-                    "/simulations/statuses",
-                    json_payload={"simulation_ids": chunk, "limit": len(chunk)},
-                    read_only=True,
-                )
+        pages = [
+            simulation_ids[start : start + _STATUSES_PAGE_SIZE]
+            for start in range(0, len(simulation_ids), _STATUSES_PAGE_SIZE)
+        ]
+
+        def fetch(page: list[str]) -> list[dict[str, Any]]:
+            return self.client.post(
+                "/simulations/statuses",
+                json_payload={"simulation_ids": page, "limit": len(page)},
+                read_only=True,
+                deadline=deadline,
             )
-        return statuses
+
+        if len(pages) <= 1:
+            return [item for page in pages for item in fetch(page)]
+        with ThreadPoolExecutor(max_workers=_POLL_WORKERS) as pool:
+            return [item for items in pool.map(fetch, pages) for item in items]
 
     def submit(
         self,
         simulation: Any,
         t_eval: Any = None,
         *,
-        initial_soc: float,
+        initial_soc: float | None = None,
         inputs: dict[str, float] | None = None,
         solver: Any = None,
+        calc_esoh: bool | None = None,
+        save_at_cycles: int | list[int] | None = None,
+        direction: str | None = None,
         project_id: str | None = None,
         timeout: float = 600,
         poll_interval: float = 2,
@@ -1009,10 +1039,11 @@ class SimulationClient:
         t_eval : array-like, optional
             Required without an experiment, starting at 0; the run lasts until its
             last value.
-        initial_soc : float
-            Initial state of charge as a fraction between 0 and 1. The server sets
-            the start state from it rather than from the parameter set's initial
-            concentrations.
+        initial_soc : float, optional
+            Initial state of charge as a fraction between 0 and 1. Omitted, the run
+            starts from the parameter set's initial concentrations, as a local
+            solve does; that needs a full-cell lithium-ion model with one particle
+            phase per electrode and a stoichiometry-based OCP.
         inputs : dict[str, float], optional
             Values for parameters set to ``"[input]"``, by parameter name. They are
             sent as the run's design parameters, so runs that differ only in their
@@ -1020,6 +1051,19 @@ class SimulationClient:
         solver : pybamm.BaseSolver, optional
             Replaces the simulation's solver for this run. The server runs
             ``IDAKLUSolver``, ``AlgebraicSolver`` and ``NonlinearSolver``.
+        calc_esoh : bool, optional
+            Whether the solution's ``summary_variables`` include the eSOH variables,
+            solved locally per cycle, as ``pybamm.Simulation.solve`` does. Defaults
+            to the model's ``calc_esoh``.
+        save_at_cycles : int or list of int, optional
+            Which cycles the solution keeps, as in ``pybamm.Simulation.solve``; the
+            others are None in ``cycles`` and left out of ``t`` and every variable,
+            but stay in ``summary_variables``. Needs an experiment. Defaults to
+            every cycle.
+        direction : {"charge", "discharge"}, optional
+            With ``initial_soc``, starts each hysteresis electrode on the OCP branch
+            that direction leaves it on, as in pybamm. It has no effect on a model
+            without OCP hysteresis, or without ``initial_soc``.
         project_id : str, optional
             Project to run in. Defaults to the client's project.
         timeout : float, optional
@@ -1039,8 +1083,12 @@ class SimulationClient:
         ------
         NotImplementedError
             If the simulation uses something the server cannot run as described
-            (e.g. a geometry override, a ``t_eval`` not starting at 0, or an
-            unsupported solver), raised before anything is submitted.
+            (e.g. a geometry override, a ``t_eval`` not starting at 0, an
+            unsupported solver, or no ``initial_soc`` for a model whose initial
+            state cannot be found from its parameter set), raised before anything
+            is submitted.
+        ValueError
+            If ``direction`` is not ``"charge"`` or ``"discharge"``.
         RuntimeError
             If the installed pybamm is not the version the server runs.
 
@@ -1059,6 +1107,9 @@ class SimulationClient:
             initial_soc=initial_soc,
             inputs=inputs,
             solver=solver,
+            calc_esoh=calc_esoh,
+            save_at_cycles=save_at_cycles,
+            direction=direction,
             project_id=project_id,
             timeout=timeout,
             poll_interval=poll_interval,
@@ -1069,9 +1120,12 @@ class SimulationClient:
         simulations: list[Any],
         t_eval: Any = None,
         *,
-        initial_soc: float,
+        initial_soc: float | None = None,
         inputs: dict[str, float] | list[dict[str, float]] | None = None,
         solver: Any = None,
+        calc_esoh: bool | None = None,
+        save_at_cycles: int | list[int] | None = None,
+        direction: str | None = None,
         project_id: str | None = None,
         timeout: float = 600,
         poll_interval: float = 2,
@@ -1091,13 +1145,19 @@ class SimulationClient:
             ``inputs``.
         t_eval : array-like, optional
             As in :meth:`submit`, for every run.
-        initial_soc : float
+        initial_soc : float, optional
             As in :meth:`submit`, for every run.
         inputs : dict or list of dict, optional
             Values for ``"[input]"`` parameters: one dict for every run, or a list
             with one dict per simulation.
         solver : pybamm.BaseSolver, optional
             Replaces each simulation's solver, as in :meth:`submit`.
+        calc_esoh : bool, optional
+            As in :meth:`submit`, for every run.
+        save_at_cycles : int or list of int, optional
+            As in :meth:`submit`, for every run.
+        direction : {"charge", "discharge"}, optional
+            As in :meth:`submit`, for every run.
         project_id : str, optional
             Project to run in. Defaults to the client's project.
         timeout : float, optional
@@ -1146,7 +1206,16 @@ class SimulationClient:
         return submit_batch(
             self.client,
             [
-                Run(simulation, t_eval, initial_soc, run_inputs, solver)
+                Run(
+                    simulation=simulation,
+                    t_eval=t_eval,
+                    initial_soc=initial_soc,
+                    inputs=run_inputs,
+                    solver=solver,
+                    calc_esoh=calc_esoh,
+                    save_at_cycles=save_at_cycles,
+                    direction=direction,
+                )
                 for simulation, run_inputs in zip(simulations, per_run, strict=True)
             ],
             project_id=project_id,
@@ -1161,6 +1230,7 @@ class SimulationClient:
         period: float | None = None,
         timeout: float = 600,
         poll_interval: float = 2,
+        experiment: bool = True,
     ) -> RemoteSolution:
         """Return the pybamm-style solution of a submitted simulation.
 
@@ -1178,6 +1248,9 @@ class SimulationClient:
             to 600.
         poll_interval : float, optional
             Seconds between status polls. Defaults to 2.
+        experiment : bool, optional
+            Whether the run came from a ``pybamm.Experiment``. Pass False for a plain
+            solve so ``cycles`` is empty, as in pybamm. Defaults to True.
 
         Returns
         -------
@@ -1190,6 +1263,7 @@ class SimulationClient:
             period=period,
             timeout=timeout,
             poll_interval=poll_interval,
+            experiment=experiment,
         )
 
     def get_result(self, simulation_id: str) -> SimulationResult:
@@ -1275,6 +1349,50 @@ class SimulationClient:
         )
         return ensure_steps_delta_columns(parquet_to_dataframe(raw))
 
+    def _read_outcome(
+        self, sim_id: str, status: str | None = None
+    ) -> dict[str, Any] | JobResponse | None:
+        """Read how a simulation that is no longer running ended.
+
+        Parameters
+        ----------
+        sim_id : str
+            A simulation the status poll did not report as running.
+        status : str, optional
+            The job status the status poll reported for it, or None when the poll
+            reported none (the simulation has no job, or the server is older).
+
+        Returns
+        -------
+        dict[str, Any] | JobResponse | None
+            The completed simulation (or legacy results with no status), the job
+            if it failed or was canceled, or None if neither shows yet.
+        """
+        # A completed poll needs only the full record. A rerun can replace its job
+        # between reads, so use that record's own status to decide the outcome.
+        if status == "completed":
+            record = self.get(sim_id)
+        else:
+            # The summary has the job's id and status and leaves out the parameters.
+            record = self.get(sim_id, summary=True)
+            status = record.get("status")
+            # Legacy inline results are visible only on the full record.
+            if status in ("completed", None) or _has_results(record):
+                record = self.get(sim_id)
+
+        status = record.get("status")
+        if status in _RUNNING_STATUSES:
+            return None
+        if status == "completed" or (status is None and _has_results(record)):
+            return record
+
+        job_id = record.get("job_id")
+        if job_id:
+            job = self.client.job.get(job_id)
+            if job.is_failed:
+                return job
+        return None
+
     def _poll_simulations(
         self,
         simulation_ids: list[str],
@@ -1318,30 +1436,40 @@ class SimulationClient:
             print(f"Polling for {len(simulation_ids)} simulation(s) completion...")
 
         while datetime.now(UTC) - start_time < timeout_delta:
-            for sim_id in simulation_ids:
-                if sim_id in completed or sim_id in failed:
-                    continue
-                # The summary has the job's status and leaves out the parameters.
-                summary = self.get(sim_id, summary=True)
-                status = summary.get("status")
-                # No status means no job to ask (deleted, or an older server): only
-                # the full record can show results, as legacy simulation_data.
-                if summary.get("storage_folder") or status in ("completed", None):
-                    simulation = self.get(sim_id)
-                    if simulation.get("storage_folder") or simulation.get(
-                        "simulation_data"
-                    ):
-                        completed[sim_id] = simulation
-                        continue
-
-                job_id = summary.get("job_id")
-                if job_id and status not in _RUNNING_STATUSES:
-                    job = self.client.job.get(job_id)
-                    if job.is_failed:
-                        failed[sim_id] = job
-                        if verbose:
-                            error = job.error or "unknown error"
-                            print(f"  Simulation {sim_id} {job.status}: {error}")
+            waiting = [
+                sim_id
+                for sim_id in simulation_ids
+                if sim_id not in completed and sim_id not in failed
+            ]
+            # One request says which runs are still going, so a poll costs the same
+            # for a thousand running simulations as for one.
+            statuses = {
+                item["simulation_id"]: item.get("status")
+                for item in self.get_statuses(waiting)
+            }
+            settled = [
+                sim_id
+                for sim_id in waiting
+                if statuses.get(sim_id) not in _RUNNING_STATUSES
+            ]
+            outcomes: list[dict[str, Any] | JobResponse | None] = []
+            if settled:
+                with ThreadPoolExecutor(max_workers=_POLL_WORKERS) as pool:
+                    outcomes = list(
+                        pool.map(
+                            self._read_outcome,
+                            settled,
+                            [statuses.get(sim_id) for sim_id in settled],
+                        )
+                    )
+            for sim_id, outcome in zip(settled, outcomes, strict=True):
+                if isinstance(outcome, JobResponse):
+                    failed[sim_id] = outcome
+                    if verbose:
+                        error = outcome.error or "unknown error"
+                        print(f"  Simulation {sim_id} {outcome.status}: {error}")
+                elif outcome is not None:
+                    completed[sim_id] = outcome
 
             elapsed = int((datetime.now(UTC) - start_time).total_seconds())
             terminal = len(completed) + len(failed)

@@ -91,7 +91,7 @@ from .models import (
     Utilization,
 )
 from .navigator import Navigator
-from .pybamm_solution import RemoteSolution, RemoteVariable
+from .pybamm_solution import RemoteSolution, RemoteSummaryVariables, RemoteVariable
 from .simulation import (
     LimitConstraint,
     LimitObjective,
@@ -179,6 +179,7 @@ __all__ = [
     "SearchResponse",
     "SearchResult",
     "RemoteSolution",
+    "RemoteSummaryVariables",
     "RemoteVariable",
     "SimulationResult",
     "SimulationUsage",

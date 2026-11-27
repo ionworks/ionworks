@@ -12,6 +12,37 @@ Release notes for the packages `ionworks` replaces are kept in the docs:
 
 <!-- New release sections are prepended below by the release-packages skill. -->
 
+## [0.4.0] - 2026-11-27
+
+### Breaking changes
+- `iw.pipeline.objectives.Pulse` and `Resistance` raise on construction, and `PulseOptions` and `ResistanceOptions` are removed; fit pulse and GITT data with `CurrentDriven` instead (#2727)
+- Requires `pybamm>=26.11.0.0` (was 26.9.0.0), the release Ionworks now runs (#2925)
+
+### Added
+- `ionworks.pybamm` solves without `initial_soc`, starting from the parameter set's initial concentrations as a local pybamm solve does; half-cell, composite and MSMR models still need it (#2964)
+- `ionworks.pybamm` solves accept `direction="charge"` or `"discharge"`, which sets the starting hysteresis branch alongside `initial_soc`, as in pybamm (#2964)
+- `sol.cycles[i]` and `sol.cycles[i].steps[j]` on `ionworks.pybamm` solutions, as in pybamm; `client.simulation.solution(id)` takes `experiment=False` for a run without one (#2959)
+- `sol.summary_variables` on `ionworks.pybamm` solutions, eSOH variables included, and `calc_esoh` on `ionworks.pybamm` solves, `submit` and `submit_batch` (#2963)
+- `save_at_cycles` on `ionworks.pybamm` solves, `submit` and `submit_batch` keeps the cycles pybamm would keep; the server still runs every cycle (#2965)
+- `ionworks.pybamm` runs drive cycles: array-built current and power steps in an experiment, and a plain solve under an interpolated `"Current function [A]"` (#2921)
+- `ionworks.pybamm` runs experiments with a time `termination` (e.g. `"10 hours"`) and no profile steps; capacity terminations still raise, now saying why (#2921)
+- `ionworks.pybamm` runs voltage terminations (`termination="2.5 V"`, alone or with a time limit), checked against each cycle's minimum voltage as pybamm does (#2970)
+- `ionworks.pybamm` runs step temperatures, an experiment-wide temperature, and an initial temperature that differs from the ambient (#2970)
+- `ionworks.pybamm` runs scheduled steps (`start_time`), except in an experiment with a profile step (#2970)
+- `DataLoader.initial_direction` (`"charge"`, `"discharge"` or `None`, from the last step before the window that moved charge) and `DataLoader.initial_temperature` (#2873)
+- `ElectrodeBalancingOptions.voltage_limits` (`"voltage limits"`) drops points outside a voltage window before fitting, as `OCPHalfCell` and `MSMRHalfCell` do (#2860)
+- `client.parameterized_model.create_version(..., model_id=...)` gives a new version another base model of the same PyBaMM class, e.g. a lumped-thermal DFN (#2923)
+- `simulation.get_statuses` takes `deadline`, a `time.monotonic()` value after which a failed status request is not retried (#2957)
+
+### Changed
+- A remote `ionworks.pybamm` solve accepts any patch of the server's pybamm release (e.g. any `26.11.*`), not only its exact version; the error names the release to install (#2958)
+- A batch of `ionworks.pybamm` runs larger than the account's concurrent-simulation limit goes out in groups of that size instead of being refused (#2960)
+- Waiting for several simulations asks for their statuses in one request per poll (100 ids each, up to 8 at once), not one request per simulation (#2957)
+- `wait_for_completion` trusts a completed status and reads only the full record, halving the requests to collect a finished batch; a completed run without `storage_folder` no longer waits out the timeout (#2957)
+
+### Fixed
+- A POST that only reads, such as a status lookup or a validation, is retried after a 5xx answer or a read timeout, as a GET is, so one failed status request no longer ends a wait (#2957)
+
 ## [0.3.0] - 2026-11-18
 
 ### Breaking changes

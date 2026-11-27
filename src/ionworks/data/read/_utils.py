@@ -10,7 +10,6 @@ import re
 import threading
 from typing import Any
 
-import fastexcel
 import polars as pl
 
 # Logger filters see only records created on their own logger, not a child's,
@@ -165,6 +164,10 @@ def list_sheet_names(filename: str | Path) -> list[str]:
     list[str]
         Sheet names in workbook order. Empty when the file is unreadable.
     """
+    # Imported where a workbook is read: at module level it maps fastexcel's native
+    # library into every process that imports ionworks.data, Excel or not.
+    import fastexcel
+
     try:
         return list(fastexcel.read_excel(str(filename)).sheet_names)
     except Exception:
@@ -252,6 +255,8 @@ def find_data_sheet(
         Name of the data sheet, or None if no sheet exposes the required
         columns.
     """
+    import fastexcel
+
     try:
         sheet_names = fastexcel.read_excel(filename).sheet_names
     except Exception:

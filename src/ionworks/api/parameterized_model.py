@@ -304,6 +304,7 @@ class ParameterizedModelClient:
         description: str | None = None,
         simulation_settings: Any = None,
         *,
+        model_id: str | None = None,
         summary: bool = False,
     ) -> ParameterizedModel:
         """Save a new version of a parameterized model with some parameters changed.
@@ -311,10 +312,11 @@ class ParameterizedModelClient:
         Pass ``summary=True`` to return metadata without parameter values or model config.
 
         Parameter values cannot be edited in place, so this is how a model is
-        revised. The version keeps the parent's base model, cell specification and
-        name, starts from the parent's parameters (calculations kept, so changing
-        an input recomputes them) and applies ``parameters`` on top. The parent is
-        left unchanged, so runs made with it keep the values they used.
+        revised. The version keeps the parent's cell specification and name, and its
+        base model unless ``model_id`` names another. It starts from the parent's
+        parameters (calculations kept, so changing an input recomputes them) and
+        applies ``parameters`` on top. The parent is left unchanged, so runs made
+        with it keep the values they used.
 
         Parameters
         ----------
@@ -329,6 +331,10 @@ class ParameterizedModelClient:
             The new version's description. Defaults to the parent's.
         simulation_settings : SimulationSettings | dict | None, optional
             The new version's simulation settings. Defaults to the parent's.
+        model_id : str | None, optional
+            Base model for the new version, e.g. the same DFN with a lumped thermal
+            model in place of an isothermal one. Defaults to the parent's. Pass any
+            parameters the new model needs that the parent lacks in ``parameters``.
 
         Returns
         -------
@@ -342,6 +348,7 @@ class ParameterizedModelClient:
                     "parameters": parameters or {},
                     "description": description,
                     "simulation_settings": simulation_settings,
+                    "model_id": model_id,
                 }.items()
                 if v is not None
             }

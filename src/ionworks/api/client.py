@@ -10,6 +10,7 @@ import gzip
 import json as json_mod
 import logging
 import os
+import time
 from typing import Any, NoReturn, cast
 from urllib.parse import urljoin
 
@@ -63,6 +64,12 @@ _GZIP_THRESHOLD = 512 * 1024  # 512 KB
 
 _RETRIED_METHODS = ("GET", "DELETE")
 
+#: Answers a read is sent again after.
+_RETRIED_STATUSES = (500, 502, 503, 504)
+
+#: Seconds before the first resend; each later one waits twice as long.
+_BACKOFF_FACTOR = 0.3
+
 #: Gateway answers to a request the app may have run: 502 also means it died mid-request.
 _GATEWAY_STATUSES = (502, 504, 524)
 
@@ -85,6 +92,19 @@ def _is_write(method: str | None, read_only: bool = False) -> bool:
     if read_only or method is None:
         return False
     return method.upper() not in _RETRIED_METHODS
+
+
+def _cut_timeout(
+    timeout: float | tuple[float | None, float | None] | None, left: float
+) -> float | tuple[float, float]:
+    """Shorten a ``requests`` timeout so no part of it waits longer than *left*."""
+
+    def cut(part: float | None) -> float:
+        return left if part is None else min(part, left)
+
+    if isinstance(timeout, tuple):
+        return (cut(timeout[0]), cut(timeout[1]))
+    return cut(timeout)
 
 
 def _is_read_timeout(e: requests.exceptions.RequestException) -> bool:
@@ -198,8 +218,8 @@ class Client:
         max_retries : int | None
             Maximum number of retries for failed requests. Defaults to 5 if not
             provided. Connection errors are retried for every request; timeouts and
-            5xx responses only for reads (GET, DELETE), since a write may already
-            have been applied.
+            5xx responses only for reads (GET, DELETE, and a POST that only reads),
+            since a write may already have been applied.
         token : str | None
             Bearer token to authenticate with instead of an API key. Sent as an
             ``Authorization: Bearer`` header. Falls back to the
@@ -308,10 +328,11 @@ class Client:
         # reached the server); read timeouts and 5xx stay idempotent-only via
         # allowed_methods, so a non-idempotent POST/PATCH is never resubmitted.
         max_retries_value = max_retries if max_retries is not None else 5
+        self._max_retries = max_retries_value
         retry_strategy = _ConnectAbortRetry(
             total=max_retries_value,  # Maximum number of retries
-            backoff_factor=0.3,  # Wait 0.3, 0.6, 1.2, 2.4, 4.8 seconds between retries
-            status_forcelist=[500, 502, 503, 504],  # Retry on these HTTP status codes
+            backoff_factor=_BACKOFF_FACTOR,
+            status_forcelist=list(_RETRIED_STATUSES),
             allowed_methods=list(_RETRIED_METHODS),  # gates read/status retries only
             raise_on_status=False,  # Don't raise exception, let it be handled below
         )
@@ -500,13 +521,15 @@ class Client:
         json_payload: dict[str, Any] | None = None,
         *,
         read_only: bool = False,
+        deadline: float | None = None,
     ) -> Any:
         """Make a request to the Ionworks API with standardized error handling.
 
         Requests use :meth:`_timeout_for`'s timeout. Connection errors are retried for
         every method; timeouts and 5xx responses only for reads, since a write may
         already have been applied. Pass ``read_only=True`` for a POST that changes
-        nothing, so it is timed and reported as a read.
+        nothing, so it is timed, retried and reported as a read, and ``deadline``
+        (a ``time.monotonic()`` value) to stop resending that POST once it passes.
         """
         url = f"{self.api_url}{endpoint}"
         try:
@@ -523,12 +546,7 @@ class Client:
                     }
                 else:
                     extra_kwargs["data"] = raw
-            response = self.session.request(
-                method,
-                url,
-                timeout=self._timeout_for(method, read_only),
-                **extra_kwargs,
-            )
+            response = self._send(method, url, read_only, deadline, **extra_kwargs)
             response.raise_for_status()
 
             # For DELETE operations, don't try to parse JSON if response is empty
@@ -546,6 +564,71 @@ class Client:
             self._raise_for_http_error(e, url, method, read_only)
         except requests.exceptions.RequestException as e:
             self._raise_for_request_error(e, url, method, read_only)
+
+    def _send(
+        self,
+        method: str,
+        url: str,
+        read_only: bool,
+        deadline: float | None = None,
+        **kwargs: Any,
+    ) -> requests.Response:
+        """Send one request, resending a read-only POST as the session resends a read.
+
+        The session's retry policy goes by method, so it never resends a POST after a
+        5xx answer or a read timeout. One that only reads is safe to send again, so it
+        gets the same retries and backoff here; connection errors the session already
+        retries for every method.
+
+        Parameters
+        ----------
+        method : str
+            The request's HTTP method.
+        url : str
+            The full URL.
+        read_only : bool
+            Whether the request changes nothing on the server.
+        deadline : float | None, optional
+            ``time.monotonic()`` value no resend may outlast: none starts after it,
+            and each one's timeout is cut to end by it. The first attempt keeps the
+            full timeout. Defaults to None, for every retry at the full timeout.
+        **kwargs : Any
+            Passed to ``requests.Session.request``; a body must be bytes, so it can be
+            sent again.
+
+        Returns
+        -------
+        requests.Response
+            The last response, which may still be a 5xx once the retries run out.
+        """
+        timeout = self._timeout_for(method, read_only)
+        resends = (
+            self._max_retries
+            if read_only and method.upper() not in _RETRIED_METHODS
+            else 0
+        )
+        attempt = 0
+        while True:
+            error: requests.exceptions.RequestException | None = None
+            try:
+                response = self.session.request(method, url, timeout=timeout, **kwargs)
+            except requests.exceptions.RequestException as e:
+                if not _is_read_timeout(e):
+                    raise
+                error = e
+            else:
+                if response.status_code not in _RETRIED_STATUSES:
+                    return response
+            delay = _BACKOFF_FACTOR * 2**attempt
+            left = None if deadline is None else deadline - time.monotonic() - delay
+            if attempt >= resends or (left is not None and left <= 0):
+                if error is not None:
+                    raise error
+                return response
+            if left is not None:
+                timeout = _cut_timeout(timeout, left)
+            time.sleep(delay)
+            attempt += 1
 
     def request_raw(
         self,
@@ -631,16 +714,26 @@ class Client:
         return self.request("GET", endpoint)
 
     def post(
-        self, endpoint: str, json_payload: dict[str, Any], *, read_only: bool = False
+        self,
+        endpoint: str,
+        json_payload: dict[str, Any],
+        *,
+        read_only: bool = False,
+        deadline: float | None = None,
     ) -> Any:
         """Make a POST request using the request helper.
 
         Pass ``read_only=True`` when the endpoint changes nothing on the server (a
-        validation, a status lookup), so it keeps the read timeout and a timeout does
-        not warn that it may have applied.
+        validation, a status lookup), so it keeps the read timeout, is retried as a
+        read, and a timeout does not warn that it may have applied. ``deadline`` (a
+        ``time.monotonic()`` value) stops those retries once it passes.
         """
         return self.request(
-            "POST", endpoint, json_payload=json_payload, read_only=read_only
+            "POST",
+            endpoint,
+            json_payload=json_payload,
+            read_only=read_only,
+            deadline=deadline,
         )
 
     def post_multipart(

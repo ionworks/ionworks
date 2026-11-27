@@ -272,35 +272,15 @@ class MSMRHalfCellModel(BaseSchema):
 class GITTModel(BaseSchema):
     """Diffusion-only model for fitting solid diffusivities to GITT or pulse data.
 
-    The model solves x-averaged spherical particle diffusion in each modelled
-    electrode, with the surface flux set by the applied current, and computes the
-    cell voltage from the electrode open-circuit potentials evaluated at the
-    particle surface stoichiometries, minus an ohmic drop through a single lumped
-    ``"Ohmic resistance [Ohm]"`` parameter. There are no reaction kinetics
-    (Butler-Volmer), no electrolyte dynamics, and no thermal effects; all
-    parameters are constant except the open-circuit potentials.
+    Solves x-averaged particle diffusion in each modelled electrode; the voltage
+    is the electrode potentials minus a lumped ``"Ohmic resistance [Ohm]"`` drop.
+    A single-phase electrode's potential is its surface OCP. With ``"particle
+    phases"`` a composite electrode gets one particle per phase, sharing one
+    potential and splitting the current by linear kinetics.
 
-    The ``"working electrode"`` option selects the cell configuration:
-
-    - ``"both"`` (default): full cell. Both electrodes are modelled and the
-      voltage is the difference of their open-circuit potentials minus the ohmic
-      drop. A positive (discharge) current delithiates the negative electrode and
-      lithiates the positive electrode.
-    - ``"positive"``: half-cell against a lithium-metal counter electrode,
-      following the pybamm half-cell convention. Only the working electrode is
-      modelled (the counter electrode contributes no overpotential) and the
-      voltage is its open-circuit potential minus the ohmic drop. A positive
-      (discharge) current lithiates the working electrode. As in pybamm,
-      anode-material half cells are also expressed with ``"positive"`` — rename
-      the anode's parameters to the positive convention first.
-
-    This is a fitting model intended for extracting solid-phase diffusivities
-    (and the lumped ohmic resistance) from GITT or pulse-relaxation measurements
-    — it is not a general-purpose simulation model. Each modelled electrode is
-    parameterised with the standard full-cell parameter names (thickness, active
-    material volume fraction, particle radius, diffusivity, OCP, maximum and
-    initial concentrations) plus the current function, electrode cross-sectional
-    area, initial temperature, and ``"Ohmic resistance [Ohm]"``.
+    ``"working electrode"`` is ``"both"`` (default, full cell) or ``"positive"``
+    (half cell against lithium metal, with anodes in the positive convention as
+    in pybamm). A positive current discharges the cell.
 
     Parameters
     ----------

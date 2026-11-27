@@ -41,16 +41,22 @@ class BatchStudy(pybamm.BatchStudy):
             Required for runs without an experiment, starting at 0.
         solver : pybamm.BaseSolver, optional
             Used by runs the study gives no solver of their own.
-        save_at_cycles, starting_solution, t_interp
+        save_at_cycles : int or list of int, optional
+            Which cycles each run's solution keeps, as in pybamm.
+        starting_solution, t_interp
             Not supported on Ionworks yet; raise ``NotImplementedError`` when set.
         calc_esoh : bool, optional
-            Accepted for pybamm compatibility; the server decides.
-        initial_soc : float
+            Whether each run's ``summary_variables`` include the eSOH variables, as
+            in pybamm. Defaults to True.
+        initial_soc : float, optional
             Initial state of charge as a fraction between 0 and 1, for every run.
-            Required for a remote solve.
+            Omitted, each run starts from its parameter set's initial
+            concentrations, as in :meth:`Simulation.solve`.
         **kwargs
             ``inputs`` (one dict for every run) is sent as each run's design
-            parameters; any other argument raises ``NotImplementedError``.
+            parameters, and ``direction`` is applied as in
+            :meth:`Simulation.solve`; any other argument raises
+            ``NotImplementedError``.
         """
         if is_local():
             return super().solve(
@@ -64,16 +70,15 @@ class BatchStudy(pybamm.BatchStudy):
                 **kwargs,
             )
         inputs = kwargs.pop("inputs", None)
+        direction = kwargs.pop("direction", None)
         kwargs.pop("showprogress", None)
         named = {
-            "save_at_cycles": save_at_cycles,
             "starting_solution": starting_solution,
             "t_interp": t_interp,
         }
         _check_remote_solve(
             "BatchStudy.solve",
             [*kwargs, *(name for name, value in named.items() if value is not None)],
-            initial_soc,
         )
         if isinstance(inputs, list):
             raise NotImplementedError(
@@ -82,7 +87,15 @@ class BatchStudy(pybamm.BatchStudy):
             )
 
         self.sims = self._simulations(solver)
-        solutions = _submit_batch(self.sims, t_eval, initial_soc, inputs)
+        solutions = _submit_batch(
+            self.sims,
+            t_eval,
+            initial_soc,
+            inputs,
+            calc_esoh=calc_esoh,
+            save_at_cycles=save_at_cycles,
+            direction=direction,
+        )
         for sim, solution in zip(self.sims, solutions, strict=True):
             sim._solution = solution
         return None

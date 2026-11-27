@@ -61,7 +61,7 @@ class Parameter(BaseSchema):
     ... )
     >>> param = iw.pipeline.transforms.Log10(parameter=raw)
     >>> # slot it into a DataFit
-    >>> obj = iw.pipeline.objectives.Pulse(
+    >>> obj = iw.pipeline.objectives.CurrentDriven(
     ...     data_input="path/to/gitt.csv", options={"model": "SPM"}
     ... )
     >>> fit = iw.pipeline.DataFit(objectives={"gitt": obj}, parameters={raw.name: param})

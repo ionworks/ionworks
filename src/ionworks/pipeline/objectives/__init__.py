@@ -24,9 +24,7 @@ from .objectives import (
     OCPHalfCell,
     OCPHalfCellOptions,
     Pulse,
-    PulseOptions,
     Resistance,
-    ResistanceOptions,
     SimulationObjective,
 )
 
@@ -54,8 +52,6 @@ __all__ = [
     "Objective",
     "OCPHalfCellOptions",
     "Pulse",
-    "PulseOptions",
     "Resistance",
-    "ResistanceOptions",
     "SimulationObjective",
 ]

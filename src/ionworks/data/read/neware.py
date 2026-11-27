@@ -6,7 +6,6 @@ from pathlib import Path
 import re
 from typing import Any
 
-import fastexcel
 import polars as pl
 
 from ... import data as iwdata, util as iwutil
@@ -244,6 +243,8 @@ class Neware(BaseReader):
                 return df_pl
 
             # Get all sheet names in the Excel file (using fastexcel for sheet discovery)
+            import fastexcel
+
             xl_reader = fastexcel.read_excel(filename)
             available_sheets = xl_reader.sheet_names
 

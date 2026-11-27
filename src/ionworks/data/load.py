@@ -111,6 +111,45 @@ def _voltage_event(step_row: dict) -> str | None:
     return f"{round(end, _VOLTAGE_EVENT_DP)} V"
 
 
+#: Marks an unset override where None is a meaningful value.
+_UNSET = object()
+
+#: Step types that leave the cell's direction where the step before left it.
+_DIRECTIONLESS_STEPS = frozenset({"Rest", "EIS"})
+
+
+def _preceding_direction(steps_pl: pl.DataFrame, start_row: int) -> str | None:
+    """Direction of the nearest step started before ``start_row`` that moved charge.
+
+    A step the window cuts into counts: the cell was being driven that way when
+    the window opened.
+
+    Parameters
+    ----------
+    steps_pl : pl.DataFrame
+        The steps table, as produced by :func:`ionworks.data.steps.summarize`.
+    start_row : int
+        First time-series row of the window, in the table's ``Start index`` frame.
+
+    Returns
+    -------
+    str or None
+        ``"charge"`` or ``"discharge"`` from the sign of that step's mean current
+        (positive is discharge), or None when no earlier step moved charge or the
+        table lacks the columns to tell.
+    """
+    if not {"Step type", "Mean current [A]", "Start index"} <= set(steps_pl.columns):
+        return None
+    moved = steps_pl.filter(
+        (pl.col("Start index") < start_row)
+        & ~pl.col("Step type").is_in(list(_DIRECTIONLESS_STEPS))
+        & (pl.col("Mean current [A]") != 0)
+    )
+    if moved.height == 0:
+        return None
+    return "discharge" if moved["Mean current [A]"][-1] > 0 else "charge"
+
+
 #: Slack on a window bound, absorbing the float round-trip of a stored pin.
 _TIME_WINDOW_TOLERANCE_S = 1e-6
 
@@ -392,6 +431,42 @@ class DataLoader:
     def initial_voltage(self, value):
         self._initial_voltage = value
 
+    @property
+    def initial_direction(self) -> str | None:
+        """Direction the cell was last driven before the window: "charge", "discharge" or None.
+
+        Taken from the nearest step started before the window that moved charge,
+        skipping rests and EIS, so it seeds a hysteresis state from the cell's
+        history. None when nothing before the window moved charge or the loader has
+        no steps. A ``time_range`` decides the window's first row, so with one set
+        this loads the time series.
+        """
+        override = getattr(self, "_direction_override", _UNSET)
+        if override is not _UNSET:
+            return override
+        self._ensure_window_loaded()
+        return getattr(self, "_initial_direction", None)
+
+    @initial_direction.setter
+    def initial_direction(self, value):
+        # Kept apart from the derived value, which a later lazy load rewrites.
+        self._direction_override = value
+
+    def _ensure_window_loaded(self):
+        """Load what fixes the window's first row: the steps, and the series under a time_range."""
+        if getattr(self, "_time_range", None):
+            self._ensure_time_series_loaded()
+        else:
+            self._ensure_steps_loaded()
+
+    @property
+    def initial_temperature(self) -> float | None:
+        """Temperature [degC] at the start of the window, or None when not recorded."""
+        if "Temperature [degC]" not in self.data.columns:
+            return None
+        value = self.data["Temperature [degC]"][0]
+        return None if value is None or math.isnan(value) else float(value)
+
     def _ensure_steps_loaded(self):
         """Fetch and apply step data from the DB on first access (steps only, no time series)."""
         if not getattr(self, "_lazy_steps_pending", False):
@@ -409,6 +484,7 @@ class DataLoader:
             self._steps_pl = None
             self._original_steps_pl = None
             self._initial_voltage = None
+            self._initial_direction = None
             self._start_idx = 0
             self._end_idx = 0
             return
@@ -422,6 +498,7 @@ class DataLoader:
         self._steps_pl = sliced_steps_pl
 
         self._initial_voltage = initial_voltage
+        self._initial_direction = _preceding_direction(steps_pl, start_idx)
         self._start_idx = start_idx
         self._end_idx = end_idx
 
@@ -504,6 +581,12 @@ class DataLoader:
             self._steps_pl = self._clip_steps_to_window(
                 self._steps_pl, time_series_pl, start_idx, end_idx
             )
+            if getattr(self, "_time_range", None):
+                # The original steps keep the measurement's offsets, not the window's.
+                offset = window[0] if window is not None else 0
+                self._initial_direction = _preceding_direction(
+                    self._original_steps_pl, start_idx + offset
+                )
             self._start_idx = start_idx
             self._end_idx = end_idx
             data_pl = time_series_pl.slice(start_idx, end_idx - start_idx)
@@ -808,6 +891,7 @@ class DataLoader:
         self._steps_pl = sliced_steps_pl
 
         self._initial_voltage = initial_voltage
+        self._initial_direction = _preceding_direction(steps_pl, start_idx)
         self._start_idx = start_idx
         self._end_idx = end_idx
 
@@ -824,6 +908,7 @@ class DataLoader:
         self._start_idx = 0
         self._end_idx = time_series_pl.height
         self._initial_voltage = None
+        self._initial_direction = None
 
         # Voltage column aliasing
         potential_ocp_column_names = [
@@ -2113,6 +2198,7 @@ class DataLoader:
         # Attributes that _setup / _init_with_steps normally initialise —
         # set safe defaults so attribute access before lazy load doesn't error.
         instance._initial_voltage = None  # noqa: SLF001
+        instance._initial_direction = None  # noqa: SLF001
         instance._original_time_series_pl = None  # noqa: SLF001
         instance._original_steps_pl = None  # noqa: SLF001
         instance._start_idx = 0  # noqa: SLF001
@@ -2134,6 +2220,7 @@ class DataLoader:
         initial_voltage,
         start_idx,
         end_idx,
+        initial_direction=None,
     ):
         """
         Create a DataLoader from already-processed data, bypassing __init__.
@@ -2150,6 +2237,8 @@ class DataLoader:
             The start index for the data.
         end_idx : int
             The end index for the data.
+        initial_direction : str, optional
+            Direction of the step before the data, ``"charge"`` or ``"discharge"``.
 
         Returns
         -------
@@ -2173,6 +2262,7 @@ class DataLoader:
         else:
             instance._steps_pl = None  # noqa: SLF001
         instance.initial_voltage = initial_voltage
+        instance._initial_direction = initial_direction  # noqa: SLF001
         instance.start_idx = start_idx
         instance.end_idx = end_idx
         instance.set_processed_internal_state()
@@ -2187,6 +2277,7 @@ class DataLoader:
             initial_voltage=self.initial_voltage,
             start_idx=self._start_idx,
             end_idx=self._end_idx,
+            initial_direction=self.initial_direction,
         )
 
     def slice_to_steps(self, first_step_idx: int, last_step_idx: int) -> DataLoader:
@@ -2231,12 +2322,19 @@ class DataLoader:
 
         start_idx = int(sliced_steps_pl["Start index"][0])
         end_idx = int(sliced_steps_pl["End index"][-1]) + 1
+        # Steps before this loader's own window are not in its table, so when none
+        # in it moved charge the slice starts in this loader's own state.
+        inherited = getattr(self, "_direction_override", _UNSET)
+        if inherited is _UNSET:
+            inherited = self._initial_direction
+        initial_direction = _preceding_direction(steps_pl, start_idx) or inherited
         capacity_column = getattr(self, "_capacity_column", None)
         transforms = getattr(self, "_transforms", {})
 
         instance = DataLoader.__new__(DataLoader)
         instance._steps_pl = sliced_steps_pl
         instance._initial_voltage = initial_voltage
+        instance._initial_direction = initial_direction
         instance._start_idx = start_idx
         instance._end_idx = end_idx
         instance._lazy_steps_pending = False

@@ -18,3 +18,9 @@ only the generated data.
 | `eis_synthetic` | `Frequency [Hz]`, `Z_Re [Ohm]`, `Z_Im [Ohm]` | DFN, frequency domain |
 | `msmr_half_cell_ocp` | `Capacity [A.h]`, `Voltage [V]` | MSMR half-cell OCP, graphite |
 | `cycle_ageing_summary` | `Cycle number`, `LLI [%]` | SPMe, solvent-diffusion-limited SEI |
+| `ocp_half_cell` | `Capacity [A.h]`, `Voltage [V]` | Smooth tanh-form positive OCP |
+| `electrode_balancing_half_cell_ocp` | `Capacity [A.h]`, `Voltage [V]` | Chen2020 positive OCP, offset window |
+| `electrode_balancing_full_cell_ocv` | `Capacity [A.h]`, `Voltage [V]` | Chen2020 OCPs, balanced full cell |
+| `msmr_full_cell_ocv` | `Capacity [A.h]`, `Voltage [V]` | MSMR graphite and NMC, full cell |
+| `calendar_ageing_lli` | `Time [s]`, `LLI [%]` | SPM, solvent-diffusion-limited SEI in storage |
+| `validation_discharge_1c` | `Time [s]`, `Current [A]`, `Voltage [V]` | DFN, 1C discharge |
