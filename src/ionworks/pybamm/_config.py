@@ -24,6 +24,8 @@ class Settings:
     #: Solve locally with pybamm instead of on Ionworks. None defers to the
     #: ``IONWORKS_PYBAMM_LOCAL`` environment variable.
     local: bool | None = None
+    #: Solve again instead of reusing an identical earlier run in the project.
+    force_rerun: bool = False
 
 
 _settings = Settings()
@@ -35,8 +37,9 @@ def configure(
     timeout: float | None = None,
     poll_interval: float | None = None,
     local: bool | None = None,
+    force_rerun: bool | None = None,
 ) -> None:
-    """Set the client, project, or polling behaviour for remote solves.
+    """Set the client, project, polling or rerun behaviour for remote solves.
 
     Anything not passed keeps its current value. Without calling this, the client is
     built from ``IONWORKS_API_KEY`` / ``IONWORKS_API_URL`` and the project is read
@@ -55,6 +58,11 @@ def configure(
     local : bool, optional
         Solve with pybamm on this machine instead of on Ionworks, so a script can
         switch without changing its import. Overrides ``IONWORKS_PYBAMM_LOCAL``.
+    force_rerun : bool, optional
+        Solve again even when an identical run already exists in the project, instead
+        of reusing its result. The earlier simulation is restarted under the same id,
+        and its stored result is cleared until the new run finishes. Stays in effect
+        for every later solve until set back to False. Defaults to False.
     """
     if client is not None:
         _settings.client = client
@@ -66,6 +74,8 @@ def configure(
         _settings.poll_interval = poll_interval
     if local is not None:
         _settings.local = local
+    if force_rerun is not None:
+        _settings.force_rerun = force_rerun
 
 
 def get_client() -> Any:

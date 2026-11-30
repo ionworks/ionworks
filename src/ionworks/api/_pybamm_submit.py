@@ -18,7 +18,7 @@ from . import _pybamm_translate as translate
 from ._project_id import resolve_project_id
 from ._pybamm_models import resolve_custom_model_id, resolve_model_id
 from .errors import IonworksError
-from .pybamm_solution import RemoteSolution
+from .pybamm_solution import RemoteSolution, link
 from .simulation import _RUNNING_STATUSES
 
 if TYPE_CHECKING:
@@ -86,6 +86,7 @@ def submit(
     save_at_cycles: int | list[int] | None = None,
     direction: str | None = None,
     project_id: str | None = None,
+    force_rerun: bool = False,
     timeout: float = 600,
     poll_interval: float = 2,
 ) -> RemoteSolution:
@@ -103,6 +104,7 @@ def submit(
             direction=direction,
         ),
         project_id,
+        force_rerun=force_rerun,
     )
     response = client.simulation.protocol(prepared.payload)
     return RemoteSolution(
@@ -119,6 +121,7 @@ def submit_batch(
     runs: Sequence[Run],
     *,
     project_id: str | None = None,
+    force_rerun: bool = False,
     timeout: float = 600,
     poll_interval: float = 2,
 ) -> list[RemoteSolution]:
@@ -147,7 +150,11 @@ def submit_batch(
         prepared = list(
             pool.map(
                 lambda r: _prepare(
-                    client, r, project_id, parts[(id(r.simulation), id(r.solver))]
+                    client,
+                    r,
+                    project_id,
+                    parts[(id(r.simulation), id(r.solver))],
+                    force_rerun=force_rerun,
                 ),
                 runs,
             )
@@ -178,7 +185,7 @@ def submit_batch(
         ):
             for index, simulation_id in zip(indices, ids, strict=True):
                 simulation_ids[index] = simulation_id
-    return [
+    solutions = [
         RemoteSolution(
             client,
             cast(str, simulation_id),
@@ -188,6 +195,8 @@ def submit_batch(
         )
         for simulation_id, item in zip(simulation_ids, prepared, strict=True)
     ]
+    link(solutions)
+    return solutions
 
 
 def _shared_config(payload: dict[str, Any]) -> dict[str, Any]:
@@ -223,7 +232,12 @@ def _model_part(
 
 
 def _prepare(
-    client: Any, run: Run, project_id: str | None, part: _ModelPart | None = None
+    client: Any,
+    run: Run,
+    project_id: str | None,
+    part: _ModelPart | None = None,
+    *,
+    force_rerun: bool,
 ) -> _Prepared:
     """Translate one run into a ``protocol`` config, refusing what cannot run."""
     simulation, t_eval, inputs = run.simulation, run.t_eval, run.inputs
@@ -273,6 +287,7 @@ def _prepare(
             "Initial SOC [%]": float(initial_soc) * 100,
         },
         "project_id": project_id,
+        "force_rerun": force_rerun,
     }
     # pybamm applies direction only when it sets the start state from initial_soc.
     if hysteresis is not None:

@@ -382,8 +382,10 @@ def _required(parameter_values: pybamm.ParameterValues, name: str) -> Any:
     return parameter_values[name]
 
 
-def experiment_period(experiment: pybamm.Experiment | None) -> float | None:
-    """Return the recording interval every experiment step asks for, in seconds.
+def experiment_period(
+    experiment: pybamm.Experiment | None,
+) -> float | list[list[float | None]] | None:
+    """Return the recording interval the experiment steps ask for, in seconds.
 
     The server samples at its own interval; a requested one is applied afterwards
     by resampling the result (``RemoteSolution``).
@@ -395,26 +397,31 @@ def experiment_period(experiment: pybamm.Experiment | None) -> float | None:
 
     Returns
     -------
-    float or None
-        The shared period, or None when no step sets one.
+    float, list of list of float or None, or None
+        The period every step shares; None when no step sets one. When steps differ,
+        one list per experiment cycle with one entry per step, None for a step that
+        sets no period.
 
     Raises
     ------
     NotImplementedError
-        If steps ask for different periods, or only some steps set one.
+        If steps differ in period in an experiment with scheduled steps.
     """
     if experiment is None:
         return None
-    periods = {step.period for step in experiment.steps}
-    if periods == {None}:
-        return None
-    if len(periods) > 1:
+    periods = [None if s.period is None else float(s.period) for s in experiment.steps]
+    if len(set(periods)) == 1:
+        return periods[0]
+    if any(step.start_time is not None for step in experiment.steps):
+        # The rest up to a scheduled step can be a step of its own on Ionworks, so
+        # the stored steps cannot be matched to the experiment's.
         raise NotImplementedError(
-            f"{_POC_LIMIT} one recording interval for every experiment step; got "
-            f"{sorted(periods, key=lambda p: (p is None, p))}. Pass "
-            "pybamm.Experiment(..., period=...) instead of per-step periods."
+            f"{_POC_LIMIT} different recording intervals (period) on different steps "
+            "only in an experiment without scheduled steps (start_time). Pass "
+            "pybamm.Experiment(..., period=...) instead."
         )
-    return float(periods.pop())
+    flat = iter(periods)
+    return [[next(flat) for _ in range(n)] for n in experiment.cycle_lengths]
 
 
 def apply_inputs(

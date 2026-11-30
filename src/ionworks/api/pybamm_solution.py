@@ -1,14 +1,18 @@
 """The result of a pybamm simulation run on Ionworks, read like a pybamm.Solution."""
 
+from concurrent.futures import Future, ThreadPoolExecutor
 from functools import cached_property
 from itertools import pairwise
+import threading
 import time
 from types import SimpleNamespace
 from typing import Any
+import weakref
 
 import numpy as np
 
 from ._pybamm_ucp import outside_ramps
+from .errors import IonworksError
 
 _TIME = "Time [s]"
 _STEP = "Step count"
@@ -98,9 +102,8 @@ class RemoteSolution(_Readable):
     evaluated on the server on first read; list it in the simulation's
     ``output_variables`` to store it with every run of a sweep instead.
 
-    ``"Discharge capacity [A.h]"`` is pybamm's: signed and continuous over the run.
-    ``client.simulation.get_result`` returns the stored column, which is positive and
-    restarts at zero on every step.
+    ``"Discharge capacity [A.h]"`` is pybamm's, signed and continuous over the run:
+    the result's ``"Capacity [A.h]"``, not its stored per-step column.
 
     ``cycles`` holds one solution per experiment cycle, and each cycle's ``steps`` one
     per step, as in pybamm.
@@ -111,11 +114,13 @@ class RemoteSolution(_Readable):
         API client used to fetch and evaluate variables.
     simulation_id : str
         Id of the submitted simulation.
-    period : float, optional
-        Recording interval the experiment asked for, in seconds. The server samples
-        at its own interval, so, as pybamm does, each step is reported every
-        ``period`` seconds from its start plus at its end, interpolating linearly
-        within the step only. Defaults to the stored times.
+    period : float or list of list of (float or None), optional
+        Recording interval the experiment asked for, in seconds: one for every step,
+        or one list per experiment cycle with one entry per step, None keeping the
+        stored times. As pybamm does, each step is reported every ``period`` seconds from its
+        start plus at its end, interpolating linearly between the server's points
+        within the step only, so values are close to a local solve's, not equal.
+        Defaults to the stored times.
     timeout : float, optional
         Seconds to wait for the run, or for a variable's evaluation. Defaults to 600.
     poll_interval : float, optional
@@ -148,7 +153,7 @@ class RemoteSolution(_Readable):
         client: Any,
         simulation_id: str,
         *,
-        period: float | None = None,
+        period: float | list[list[float | None]] | None = None,
         timeout: float = 600,
         poll_interval: float = 2,
         experiment: bool = True,
@@ -171,14 +176,24 @@ class RemoteSolution(_Readable):
         self._save_at_cycles = save_at_cycles
         self._planned_cycles = planned_cycles
         self._columns: _Columns | None = None
-        #: Per step: the stored rows it spans and the times it is reported at.
-        self._segments: list[tuple[slice, np.ndarray]] | None = None
-        self._skipped: set[int] | None = None
-        self._capacity: np.ndarray | None = None
+        #: Per step: the stored rows it spans and the times it is reported at, None
+        #: for the stored times.
+        self._segments: list[tuple[slice, np.ndarray | None]] | None = None
+        #: Per step: whether it was already finished at its start.
+        self._skipped = np.zeros(0, dtype=bool)
+        #: Per stored cycle: its steps, as a slice of the segments.
+        self._cycle_steps: list[slice] = []
+        #: The experiment's number for each of ``_cycles``, from 1.
+        self._cycle_numbers: list[int] = []
         #: Variables the server could not evaluate, with its reason.
         self._failed: dict[str, str] = {}
         self._cycles: list[RemoteSubSolution] | None = None
         self._complete = False
+        #: Reported failed or canceled by a batch poll; its own read says how.
+        self._settled = False
+        #: The download its batch started ahead of this run's read, held until then.
+        self._ahead: Future[Any] | None = None
+        self._batch = _Batch([self])
 
     def wait(self) -> "RemoteSolution":
         """Block until the run has finished, raising if it failed or timed out.
@@ -189,14 +204,34 @@ class RemoteSolution(_Readable):
             This solution, for chaining.
         """
         if not self._complete:
-            self._client.simulation.wait_for_completion(
-                self.simulation_id,
-                timeout=self.timeout,
-                poll_interval=self.poll_interval,
-                verbose=False,
-            )
-            self._complete = True
+            self._batch.wait_for(self)
         return self
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Leave out the batch and any download ahead, which do not pickle.
+
+        Returns
+        -------
+        dict[str, Any]
+            The solution's attributes, without its batch or download ahead.
+        """
+        state = self.__dict__.copy()
+        state.pop("_batch", None)
+        state.pop("_ahead", None)
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restore a pickled or copied solution as a batch of its own.
+
+        Parameters
+        ----------
+        state : dict[str, Any]
+            Attributes from ``__getstate__``, or from a pickle made before batches,
+            which has no ``_settled``.
+        """
+        self.__dict__.update({"_settled": False, **state})
+        self._ahead = None
+        self._batch = _Batch([self])
 
     @property
     def _steps(self) -> slice | list[slice]:
@@ -220,10 +255,10 @@ class RemoteSolution(_Readable):
         every = self._every_cycle()
         if self._save_at_cycles is None:
             return every
-        count = self._planned_cycles or len(every)
+        count = self._planned_cycles or len(self._cycle_steps)
         return [
             cycle if _saved(number, count, self._save_at_cycles) else None
-            for number, cycle in enumerate(every, start=1)
+            for number, cycle in zip(self._cycle_numbers, every, strict=True)
         ]
 
     def _every_cycle(self) -> list["RemoteSubSolution"]:
@@ -231,14 +266,19 @@ class RemoteSolution(_Readable):
             return []
         if self._cycles is None:
             columns = self._stored()
-            cycle = columns.get(_CYCLE)
-            if cycle is None or _STEP not in columns:
+            if _CYCLE not in columns or _STEP not in columns:
                 raise self._no_cycle_columns()
-            # A step belongs to the cycle it starts in.
-            ids = cycle[[rows.start for rows, _ in self._step_segments()]]
+            self._step_segments()
+            # pybamm leaves out a cycle whose one step was finished at its start; the
+            # cycles after it keep their numbers.
+            kept = [
+                (number, steps)
+                for number, steps in enumerate(self._cycle_steps, start=1)
+                if not self._skipped[steps].all()
+            ]
+            self._cycle_numbers = [number for number, _ in kept]
             self._cycles = [
-                RemoteSubSolution(self, slice(start, stop), cycle=True)
-                for start, stop in pairwise(_bounds(ids))
+                RemoteSubSolution(self, steps, cycle=True) for _, steps in kept
             ]
         return self._cycles
 
@@ -287,73 +327,119 @@ class RemoteSolution(_Readable):
     def _stored(self) -> "_Columns":
         if self._columns is None:
             self.wait()
-            frame = self._client.simulation.get_result(self.simulation_id).time_series
-            self._columns = _Columns(frame)
+            try:
+                self._columns = self._batch.fetch(self)
+            except IonworksError as error:
+                if error.status_code != 404:
+                    raise
+                # A rerun clears stored results, maybe after a poll saw this run done.
+                self._complete = False
+                self.wait()
+                self._columns = self._batch.fetch(self)
         return self._columns
 
     def _stored_t(self) -> np.ndarray:
         return self._stored()[_TIME]
 
-    def _step_segments(self) -> list[tuple[slice, np.ndarray]]:
+    def _step_segments(self) -> list[tuple[slice, np.ndarray | None]]:
         """Split the stored rows by step and pick each step's reporting times."""
         if self._segments is None:
             columns = self._stored()
             stored = columns[_TIME]
             steps = columns.get(_STEP)
+            cycle = columns.get(_CYCLE)
             # Without step boundaries the whole run is treated as one step.
             bounds = [0, len(stored)] if steps is None else _bounds(steps)
-            self._segments = []
-            for start, stop in pairwise(bounds):
-                if self._period is None:
-                    times = stored[start:stop]
-                else:
-                    t0, t1 = stored[start], stored[stop - 1]
-                    times = np.arange(t0, t1, self._period)
+            rows = [slice(start, stop) for start, stop in pairwise(bounds)]
+            if steps is not None and cycle is not None:
+                # A step belongs to the cycle it starts in.
+                self._cycle_steps = [
+                    slice(start, stop)
+                    for start, stop in pairwise(_bounds(cycle[bounds[:-1]]))
+                ]
+            self._skipped = _skipped_mask(stored, rows)
+            if self._experiment:
+                self._check_feasible()
+            segments = []
+            for step, period in zip(rows, self._step_periods(len(rows)), strict=True):
+                times = None
+                if period is not None:
+                    t0, t1 = stored[step.start], stored[step.stop - 1]
+                    times = np.arange(t0, t1, period)
                     # Float steps can land a hair short of the end; keep one end.
                     times = times[times < t1 - 1e-9 * max(1.0, abs(t1))]
                     times = np.append(times, t1)
-                self._segments.append((slice(start, stop), times))
+                segments.append((step, times))
+            self._segments = segments
         return self._segments
 
-    def _skipped_steps(self) -> set[int]:
-        """Steps already finished at their start: one point, at a neighbour's time.
+    def _check_feasible(self) -> None:
+        """Refuse, as pybamm's solve does, a cycle of several steps all finished at
+        their start."""
+        for number, steps in enumerate(self._cycle_steps, start=1):
+            skipped = self._skipped[steps]
+            if len(skipped) > 1 and skipped.all():
+                import pybamm
 
-        pybamm drops such a step's point when it joins steps into a cycle or a run.
-        """
-        if self._skipped is None:
-            segments = self._step_segments()
-            ends = [(times[0], times[-1]) for _, times in segments]
-            self._skipped = {
-                i
-                for i, (_, times) in enumerate(segments)
-                if len(times) == 1
-                and (
-                    (i > 0 and times[0] == ends[i - 1][1])
-                    or (i + 1 < len(ends) and times[0] == ends[i + 1][0])
+                raise pybamm.SolverError(
+                    f"All steps in cycle {number} of simulation {self.simulation_id} "
+                    "are infeasible due to exceeded bounds at initial conditions."
                 )
-            }
-        return self._skipped
+
+    def _step_periods(self, count: int) -> list[float | None]:
+        """Each stored step's period, matched to the experiment's steps cycle by
+        cycle."""
+        periods = self._period
+        if not isinstance(periods, list):
+            return [periods] * count
+        if not self._cycle_steps:
+            raise self._no_cycle_columns()
+        if len(self._cycle_steps) > len(periods):
+            raise NotImplementedError(
+                f"Simulation {self.simulation_id} stored {len(self._cycle_steps)} "
+                f"cycles but the experiment has {len(periods)}, so the per-step "
+                "periods cannot be matched to its steps."
+            )
+        matched: list[float | None] = []
+        last = len(self._cycle_steps)
+        for number, (steps, planned) in enumerate(
+            zip(self._cycle_steps, periods, strict=False), start=1
+        ):
+            stored = steps.stop - steps.start
+            # A termination can stop the run partway through its last cycle.
+            if stored > len(planned) or (number < last and stored != len(planned)):
+                raise NotImplementedError(
+                    f"Simulation {self.simulation_id} stored {stored} steps in cycle "
+                    f"{number} but the experiment has {len(planned)}, so the "
+                    "per-step periods cannot be matched to its steps."
+                )
+            matched += planned[:stored]
+        return matched
 
     def _report(
         self, entries: np.ndarray, steps: slice | list[slice] = slice(None)
     ) -> np.ndarray:
         """Return stored-row ``entries`` over ``steps`` at the reported times."""
+        every = self._step_segments()
         if isinstance(steps, list):
-            return np.concatenate([self._report(entries, part) for part in steps])
-        segments = self._step_segments()
-        chosen = range(len(segments))[steps]
-        kept = chosen
-        if len(chosen) > 1:
-            kept = [i for i in chosen if i not in self._skipped_steps()]
-        if self._period is None:
-            if len(kept) == len(chosen):
-                return entries[segments[kept[0]][0].start : segments[kept[-1]][0].stop]
-            return np.concatenate([entries[segments[i][0]] for i in kept])
+            picked = np.concatenate([np.arange(len(every))[part] for part in steps])
+        else:
+            picked = np.arange(len(every))[steps]
+        skipped = self._skipped[picked]
+        if skipped.any() and not skipped.all():
+            # As pybamm adds solutions: a step finished at its start adds no point
+            # beside a solved one.
+            picked = picked[~skipped]
+        elif self._period is None and isinstance(steps, slice):
+            return entries[every[picked[0]][0].start : every[picked[-1]][0].stop]
+        segments = [every[i] for i in picked]
         stored = self._stored_t()
         return np.concatenate(
             [
-                np.interp(times, stored[rows], entries[rows])
-                for rows, times in (segments[i] for i in kept)
+                entries[rows]
+                if times is None
+                else np.interp(times, stored[rows], entries[rows])
+                for rows, times in segments
             ]
         )
 
@@ -361,7 +447,14 @@ class RemoteSolution(_Readable):
         """Return ``name`` over every stored row, evaluating it if it is not stored."""
         columns = self._stored()
         if name == "Discharge capacity [A.h]" and name in columns:
-            return self._discharge_capacity()
+            # The stored column restarts every step; the result's continuous signed
+            # capacity is pybamm's discharge capacity.
+            if "Capacity [A.h]" not in columns:
+                raise NotImplementedError(
+                    f"Simulation {self.simulation_id} stores no charge capacity, so "
+                    "pybamm's signed discharge capacity cannot be read from it."
+                )
+            return columns["Capacity [A.h]"]
         if name not in columns:
             self._evaluate_missing([name])
         if name in self._failed:
@@ -369,29 +462,6 @@ class RemoteSolution(_Readable):
         if name not in columns:
             raise KeyError(f"{name}: not returned for simulation {self.simulation_id}")
         return columns[name]
-
-    def _discharge_capacity(self) -> np.ndarray:
-        """PyBaMM's signed capacity, continuous across steps and cycles.
-
-        Ionworks stores separate positive discharge and charge integrals, each
-        starting at zero per step. Keep their difference and carry each step's
-        final value forward; integrating sampled current would lose accuracy.
-        """
-        if self._capacity is None:
-            columns = self._stored()
-            charge = columns.get("Charge capacity [A.h]")
-            if charge is None:
-                raise NotImplementedError(
-                    "PyBaMM discharge capacity requires stored charge capacity "
-                    "to reconstruct the signed integral."
-                )
-            capacity = columns["Discharge capacity [A.h]"] - charge
-            if len(capacity):
-                stops = np.array([rows.stop for rows, _ in self._step_segments()])
-                offsets = np.r_[0.0, np.cumsum(capacity[stops[:-1] - 1])]
-                capacity = capacity + np.repeat(offsets, np.diff(stops, prepend=0))
-            self._capacity = capacity
-        return self._capacity
 
     def _post_evaluate(self, names: list[str]) -> Any:
         endpoint = f"/simulations/{self.simulation_id}/evaluate"
@@ -444,6 +514,175 @@ class RemoteSolution(_Readable):
         for failure in (job.result or {}).get("failed_variables") or []:
             if failure.get("variable") in names:
                 self._failed[failure["variable"]] = failure.get("error")
+
+
+#: Finished runs kept downloading ahead of a batch read in order.
+_READ_AHEAD = 7
+_pool: ThreadPoolExecutor | None = None
+_pool_guard = threading.Lock()
+
+
+def _download_pool() -> ThreadPoolExecutor:
+    """The pool every batch downloads ahead on, started on first use.
+
+    Its threads are not daemons, so the interpreter exits only once the downloads
+    already started ahead finish, about one download's time after a loop abandoned
+    early. Nothing marks a loop abandoned, so nothing cancels them.
+    """
+    global _pool
+    with _pool_guard:
+        if _pool is None:
+            _pool = ThreadPoolExecutor(
+                max_workers=_READ_AHEAD, thread_name_prefix="ionworks-read-ahead"
+            )
+        return _pool
+
+
+def link(solutions: list[RemoteSolution]) -> None:
+    """Make solutions submitted together wait and download as one batch.
+
+    Parameters
+    ----------
+    solutions : list[RemoteSolution]
+        The batch's solutions, in the order they are likely to be read.
+    """
+    batch = _Batch(solutions)
+    for solution in solutions:
+        solution._batch = batch
+
+
+class _Batch:
+    """Runs submitted together, which wait and download their results as a group.
+
+    A sweep is read in a loop, one solution after another. Waiting on any run polls
+    every unfinished run in one status request, and once runs are read in order, each
+    read keeps the next finished ones downloading in the background. Members are held
+    weakly, so keeping one solution does not keep the others, or what they downloaded,
+    alive.
+
+    Parameters
+    ----------
+    members : list[RemoteSolution]
+        The batch's solutions, in submission order.
+    """
+
+    def __init__(self, members: list[RemoteSolution]) -> None:
+        self._members = [weakref.ref(member) for member in members]
+        self._lock = threading.Lock()
+
+    def _alive(self, start: int = 0) -> list[RemoteSolution]:
+        return [m for ref in self._members[start:] if (m := ref()) is not None]
+
+    def _position(self, member: RemoteSolution) -> int | None:
+        """``member``'s place in the batch, or None for a member it does not list."""
+        return next((i for i, ref in enumerate(self._members) if ref() is member), None)
+
+    def wait_for(self, member: RemoteSolution) -> None:
+        """Block until ``member`` has finished, marking every run seen finished.
+
+        A completed status is trusted, so a finished run costs no record read. Any
+        other settled status goes to ``wait_for_completion``, which reads how the
+        run ended and raises if it failed. Runs reported failed or canceled leave
+        the batch's later polls, and their own read goes straight to that full wait.
+        One deadline covers every poll and sleep.
+
+        Parameters
+        ----------
+        member : RemoteSolution
+            The solution being read, whose ``timeout`` and ``poll_interval`` apply.
+
+        Raises
+        ------
+        TimeoutError
+            If ``member`` is still queued or running at its ``timeout``.
+        """
+        from .simulation import _RUNNING_STATUSES
+
+        simulations = member._client.simulation
+        deadline = time.monotonic() + member.timeout
+        while not member._settled:
+            pending = [m for m in self._alive() if not (m._complete or m._settled)]
+            if not any(m is member for m in pending):
+                pending.append(member)
+            ids = list(dict.fromkeys(m.simulation_id for m in pending))
+            statuses = {
+                item["simulation_id"]: item.get("status")
+                for item in simulations.get_statuses(ids, deadline=deadline)
+            }
+            for m in pending:
+                status = statuses.get(m.simulation_id)
+                if status == "completed":
+                    m._complete = True
+                elif status is not None and status not in _RUNNING_STATUSES:
+                    m._settled = True
+            if member._complete:
+                return
+            if statuses.get(member.simulation_id) not in _RUNNING_STATUSES:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"Simulation {member.simulation_id} did not complete within "
+                    f"{member.timeout} seconds"
+                )
+            time.sleep(min(member.poll_interval, remaining))
+        # Failed, canceled, or no job to report (results from before jobs). The
+        # second's floor lets a run settled at the deadline say why.
+        simulations.wait_for_completion(
+            member.simulation_id,
+            timeout=max(deadline - time.monotonic(), 1.0),
+            poll_interval=member.poll_interval,
+            verbose=False,
+        )
+        member._complete = True
+
+    def fetch(self, member: RemoteSolution) -> "_Columns":
+        """Return ``member``'s time series, keeping the next runs' downloading.
+
+        Runs are read in order when the run before ``member`` has its time series.
+        Then each of the next ``_READ_AHEAD`` finished runs not yet read has a download
+        started, which it holds until its own read. A read waits only for its own
+        download, and a download ahead that failed is tried again, so the read raises
+        the error of its own attempt. Columns another read installed are never
+        replaced, so variables evaluated into them are kept.
+
+        Parameters
+        ----------
+        member : RemoteSolution
+            A finished solution.
+
+        Returns
+        -------
+        _Columns
+            ``member``'s stored columns.
+        """
+        with self._lock:
+            if member._columns is not None:
+                return member._columns
+            position = self._position(member)
+            previous = self._members[position - 1]() if position else None
+            if previous is not None and previous._columns is not None:
+                unread = [
+                    m
+                    for m in self._alive(position + 1)
+                    if m._complete and m._columns is None
+                ]
+                for other in unread[:_READ_AHEAD]:
+                    if other._ahead is None:
+                        other._ahead = _download_pool().submit(
+                            other._client.simulation._time_series, other.simulation_id
+                        )
+            ahead = member._ahead
+        if ahead is not None and ahead.exception() is None:
+            frame = ahead.result()
+        else:
+            frame = member._client.simulation._time_series(member.simulation_id)
+        columns = _Columns(frame)
+        with self._lock:
+            member._ahead = None
+            if member._columns is None:
+                member._columns = columns
+            return member._columns
 
 
 class _Unsupported(AttributeError, NotImplementedError):
@@ -581,6 +820,22 @@ def _ends(entries: np.ndarray) -> np.ndarray:
     time, so the state it stands for is its neighbour's.
     """
     return entries[~np.isnan(entries)][[0, -1]]
+
+
+def _skipped_mask(stored: np.ndarray, steps: list[slice]) -> np.ndarray:
+    """Which steps were already finished at their start: one row, at a neighbour's
+    time."""
+    return np.array(
+        [
+            step.stop - step.start == 1
+            and (
+                (step.start > 0 and stored[step.start] == stored[step.start - 1])
+                or (step.stop < len(stored) and stored[step.start] == stored[step.stop])
+            )
+            for step in steps
+        ],
+        dtype=bool,
+    )
 
 
 def _bounds(ids: np.ndarray) -> list[int]:

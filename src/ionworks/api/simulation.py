@@ -396,6 +396,15 @@ class ProtocolSimulationBatchRequest(_StrictModel):
             "defined in the experiment template."
         ),
     )
+    outputs_only: bool | None = Field(
+        default=None,
+        description=(
+            "Keep only the simulation's output variables (the default time "
+            "series, ``extra_variables`` and what the protocol's metrics read) "
+            "instead of the solver's full state. Much smaller for large models and "
+            "long runs, but a variable not kept cannot be read afterwards."
+        ),
+    )
     simulation_settings: dict[str, Any] | None = Field(
         default=None,
         description=(
@@ -425,6 +434,14 @@ class ProtocolSimulationBatchRequest(_StrictModel):
             "of any input optimizing an objective while every constrained variable "
             "stays within its min/max over the run. A value given for the searched "
             "input in experiment_parameters is ignored."
+        ),
+    )
+    force_rerun: bool = Field(
+        default=False,
+        description=(
+            "Solve again even when an identical run already exists in the project, "
+            "restarting that simulation in place (same id) instead of reusing its "
+            "result."
         ),
     )
 
@@ -640,6 +657,8 @@ class SimulationClient:
               protocol input (peak power, maximum flight time) found by
               bisection; the limit is reported in the simulation's metrics. See
               :class:`ProtocolSimulationBatchRequest` for the two kinds.
+            - force_rerun: Optional bool — solve again instead of reusing an
+              identical run in the project, restarting it under the same id.
 
         Returns
         -------
@@ -747,6 +766,8 @@ class SimulationClient:
               protocol input (peak power, maximum flight time) found by
               bisection; the limit is reported in the simulation's metrics. See
               :class:`ProtocolSimulationBatchRequest` for the two kinds.
+            - force_rerun: Optional bool — solve again instead of reusing an
+              identical run in the project, restarting it under the same id.
 
         Returns
         -------
@@ -827,6 +848,7 @@ class SimulationClient:
             "max_backward_jumps": validated_config.max_backward_jumps,
             "study_id": validated_config.study_id,
             "extra_variables": validated_config.extra_variables,
+            "outputs_only": validated_config.outputs_only,
             "simulation_settings": validated_config.simulation_settings,
             "operating_limit": _operating_limit_payload(
                 validated_config.operating_limit
@@ -834,6 +856,7 @@ class SimulationClient:
             # Scopes a quick model's parameterized model to the project; the
             # backend rejects a quick model that has no project to belong to.
             "project_id": project_id,
+            "force_rerun": validated_config.force_rerun or None,
         }
         # Strip None values so the backend uses its own defaults
         batch_payload = {k: v for k, v in batch_payload.items() if v is not None}
@@ -1018,6 +1041,7 @@ class SimulationClient:
         save_at_cycles: int | list[int] | None = None,
         direction: str | None = None,
         project_id: str | None = None,
+        force_rerun: bool = False,
         timeout: float = 600,
         poll_interval: float = 2,
     ) -> RemoteSolution:
@@ -1028,7 +1052,8 @@ class SimulationClient:
         ``pybamm.lithium_ion`` model maps to a model in the project by class and
         options; any other model, or a built-in one edited after construction, is
         serialised with pybamm and uploaded to the project once. An identical
-        earlier run in the project is reused instead of re-solved.
+        earlier run in the project is reused instead of re-solved, unless
+        ``force_rerun`` is set.
 
         Parameters
         ----------
@@ -1066,6 +1091,9 @@ class SimulationClient:
             without OCP hysteresis, or without ``initial_soc``.
         project_id : str, optional
             Project to run in. Defaults to the client's project.
+        force_rerun : bool, optional
+            Solve again even if an identical run exists in the project, restarting
+            it under the same id; its earlier result is replaced. Defaults to False.
         timeout : float, optional
             Seconds the solution waits for the run, or for a variable's evaluation.
             Defaults to 600.
@@ -1111,6 +1139,7 @@ class SimulationClient:
             save_at_cycles=save_at_cycles,
             direction=direction,
             project_id=project_id,
+            force_rerun=force_rerun,
             timeout=timeout,
             poll_interval=poll_interval,
         )
@@ -1127,6 +1156,7 @@ class SimulationClient:
         save_at_cycles: int | list[int] | None = None,
         direction: str | None = None,
         project_id: str | None = None,
+        force_rerun: bool = False,
         timeout: float = 600,
         poll_interval: float = 2,
     ) -> list[RemoteSolution]:
@@ -1160,6 +1190,8 @@ class SimulationClient:
             As in :meth:`submit`, for every run.
         project_id : str, optional
             Project to run in. Defaults to the client's project.
+        force_rerun : bool, optional
+            As in :meth:`submit`, for every run.
         timeout : float, optional
             Seconds each solution waits for its run. Defaults to 600.
         poll_interval : float, optional
@@ -1219,6 +1251,7 @@ class SimulationClient:
                 for simulation, run_inputs in zip(simulations, per_run, strict=True)
             ],
             project_id=project_id,
+            force_rerun=force_rerun,
             timeout=timeout,
             poll_interval=poll_interval,
         )
@@ -1227,7 +1260,7 @@ class SimulationClient:
         self,
         simulation_id: str,
         *,
-        period: float | None = None,
+        period: float | list[list[float | None]] | None = None,
         timeout: float = 600,
         poll_interval: float = 2,
         experiment: bool = True,
@@ -1240,9 +1273,11 @@ class SimulationClient:
         ----------
         simulation_id : str
             Id of the simulation, e.g. ``RemoteSolution.simulation_id``.
-        period : float, optional
+        period : float or list of list of (float or None), optional
             Recording interval to resample each step at, in seconds, as the
-            experiment's ``period`` did. Defaults to the stored times.
+            experiment's ``period`` did: one for every step, or one list per
+            experiment cycle with one entry per step, as for :class:`RemoteSolution`.
+            Defaults to the stored times.
         timeout : float, optional
             Seconds to wait for the run, or for a variable's evaluation. Defaults
             to 600.
@@ -1299,20 +1334,13 @@ class SimulationClient:
             authentication failures, server errors, or a missing simulation
             ID.
         """
-        base = f"/simulations/{simulation_id}"
         with ThreadPoolExecutor(max_workers=3) as pool:
-            ts_fut = pool.submit(
-                self.client.request_raw, "GET", f"{base}/time_series/download"
-            )
-            steps_fut = pool.submit(
-                self.client.request_raw, "GET", f"{base}/steps/download"
-            )
+            ts_fut = pool.submit(self._time_series, simulation_id)
+            steps_fut = pool.submit(self.get_steps, simulation_id)
             # Only metrics are read, and the summary has them.
             sim_fut = pool.submit(self.get, simulation_id, summary=True)
-            time_series = ensure_time_series_capacity_columns(
-                parquet_to_dataframe(ts_fut.result())
-            )
-            steps = ensure_steps_delta_columns(parquet_to_dataframe(steps_fut.result()))
+            time_series = ts_fut.result()
+            steps = steps_fut.result()
             simulation = sim_fut.result()
 
         metrics = simulation.get("metrics") or {}
@@ -1348,6 +1376,28 @@ class SimulationClient:
             "GET", f"/simulations/{simulation_id}/steps/download"
         )
         return ensure_steps_delta_columns(parquet_to_dataframe(raw))
+
+    def _time_series(self, simulation_id: str) -> DataFrame:
+        """The ``time_series`` frame of :meth:`get_result`, downloaded alone.
+
+        A ``RemoteSolution`` reads only the time series, so it skips the steps
+        download and the record read that ``get_result`` adds.
+
+        Parameters
+        ----------
+        simulation_id : str
+            The UUID of a completed simulation.
+
+        Returns
+        -------
+        DataFrame
+            The stored time series with its capacity columns, in the active
+            dataframe backend.
+        """
+        raw = self.client.request_raw(
+            "GET", f"/simulations/{simulation_id}/time_series/download"
+        )
+        return ensure_time_series_capacity_columns(parquet_to_dataframe(raw))
 
     def _read_outcome(
         self, sim_id: str, status: str | None = None

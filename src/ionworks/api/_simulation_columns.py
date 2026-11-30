@@ -45,12 +45,21 @@ def ensure_time_series_capacity_columns(df: DataFrame) -> DataFrame:
 
     if "Capacity [A.h]" not in pl_df.columns:
         if "Step count" in pl_df.columns:
-            # Chain per-step discharge/charge ends into a continuous capacity.
+            # Chain per-step ends into a continuous capacity; a missing end adds
+            # nothing, so it can neither reset nor blank the later steps.
             step_ends = (
                 pl_df.group_by("Step count", maintain_order=True)
                 .agg(
-                    pl.col("Discharge capacity [A.h]").last().alias("d_end"),
-                    pl.col("Charge capacity [A.h]").last().alias("c_end"),
+                    pl.col(column)
+                    .last()
+                    .cast(pl.Float64)
+                    .fill_nan(0.0)
+                    .fill_null(0.0)
+                    .alias(alias)
+                    for column, alias in (
+                        ("Discharge capacity [A.h]", "d_end"),
+                        ("Charge capacity [A.h]", "c_end"),
+                    )
                 )
                 .sort("Step count")
                 .with_columns(

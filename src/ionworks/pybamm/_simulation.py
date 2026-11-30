@@ -140,6 +140,7 @@ class Simulation(pybamm.Simulation):
             save_at_cycles=save_at_cycles,
             direction=direction,
             project_id=project_id,
+            force_rerun=settings.force_rerun,
             timeout=settings.timeout,
             poll_interval=settings.poll_interval,
         )
@@ -184,6 +185,7 @@ def _submit_batch(
         save_at_cycles=save_at_cycles,
         direction=direction,
         project_id=project_id,
+        force_rerun=settings.force_rerun,
         timeout=settings.timeout,
         poll_interval=settings.poll_interval,
     )

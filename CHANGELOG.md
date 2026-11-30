@@ -12,6 +12,21 @@ Release notes for the packages `ionworks` replaces are kept in the docs:
 
 <!-- New release sections are prepended below by the release-packages skill. -->
 
+## [0.5.0] - 2026-11-30
+
+### Added
+- `force_rerun` on `client.simulation.submit`, `submit_batch`, `ProtocolSimulationBatchRequest` and `ionworks.pybamm.configure` solves again instead of reusing an identical run in the project, restarting it under the same id (#2972)
+- `outputs_only` on `ProtocolSimulationBatchRequest` keeps only the run's output variables (default time series, `extra_variables`, what metrics read) instead of solver states; a variable not kept cannot be read later (#2949)
+- `ionworks.pybamm` experiments run with a different recording `period` on each step, except alongside scheduled steps; `RemoteSolution` and `client.simulation.solution` take `period` as one list per cycle (#2972)
+
+### Changed
+- `ionworks.pybamm` solutions submitted together share one status poll and, read in order, download the next finished runs in the background; only the time series is fetched, one request per run instead of five (#2976)
+- `RemoteSolution["Discharge capacity [A.h]"]` reads the run's continuous `Capacity [A.h]` from the server instead of rebuilding it from per-step totals (#2972)
+- Requires `pydantic>=2.14.4` (#2986)
+
+### Fixed
+- A step skipped at its start no longer adds a duplicate point to `ionworks.pybamm` solution times; as in pybamm, a cycle of only that step is left out of `cycles` (#2972)
+
 ## [0.4.0] - 2026-11-27
 
 ### Breaking changes
