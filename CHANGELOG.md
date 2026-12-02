@@ -12,6 +12,23 @@ Release notes for the packages `ionworks` replaces are kept in the docs:
 
 <!-- New release sections are prepended below by the release-packages skill. -->
 
+## [0.6.0] - 2026-12-02
+
+### Added
+- `RemoteSolution.get_data_dict`, `save_data` and `data` work on a run, a cycle or a step, with the same keys and formats as a local pybamm solution (#2990)
+- `ionworks.pybamm` runs a plain `solve(t_eval)` whose initial temperature differs from the ambient (#2991)
+- `ionworks.pybamm` starts half-cell, composite and MSMR solves from the parameter set without `initial_soc`, raising `NotImplementedError` when no SOC reproduces it (#2993)
+
+### Changed
+- `ionworks.pybamm` runs come back at the times a local solve records, from each step's `period` or the solve's `t_interp`, so existing runs return a different time grid than 0.5.0's linear resample (#2994)
+
+### Fixed
+- `ionworks.pybamm` runs a power step that ends on a voltage, in text and step form (#2992)
+- `ionworks.pybamm` compares step voltage cut-offs with the battery voltage when cells are connected in series, as pybamm does (#3003)
+- `ionworks.pybamm` accepts a start voltage such as `initial_soc="4.0 V"` (#3007)
+- `DataLoader.from_db` loads an OCP measurement (no `Time [s]` column); `cell_measurement.steps`, `Navigator.steps` and `detail()` give `None` steps for it; older releases raise a polars `ComputeError` (#2895)
+- On Windows, saving a login retries when the lock file is refused (`ACCESS_DENIED`), and raises that `PermissionError` rather than a busy-lock `TimeoutError` if it never succeeds (#2846)
+
 ## [0.5.0] - 2026-11-30
 
 ### Added

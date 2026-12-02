@@ -205,7 +205,7 @@ class Navigator:
         """Page through a paginated SDK endpoint and return every item."""
         return collect_all_pages(fetch_page, self.page_size)
 
-    def steps(self, measurement_id: str) -> DataFrame:
+    def steps(self, measurement_id: str) -> DataFrame | None:
         """Return the step summary DataFrame for a measurement (cached).
 
         Parameters
@@ -215,15 +215,17 @@ class Navigator:
 
         Returns
         -------
-        DataFrame
+        DataFrame | None
             Step summary in the currently configured DataFrame backend
-            (pandas or polars; see :func:`set_dataframe_backend`).
+            (pandas or polars; see :func:`set_dataframe_backend`), or None for a
+            measurement with no time axis, such as an OCP curve.
         """
         if measurement_id not in self._steps:
             self._steps[measurement_id] = self.client.cell_measurement.steps(
                 measurement_id
             )
-        return self._steps[measurement_id].copy()
+        steps = self._steps[measurement_id]
+        return None if steps is None else steps.copy()
 
     def time_series(self, measurement_id: str) -> DataFrame:
         """Return the time-series DataFrame for a measurement (cached).

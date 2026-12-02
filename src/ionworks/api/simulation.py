@@ -1034,12 +1034,13 @@ class SimulationClient:
         simulation: Any,
         t_eval: Any = None,
         *,
-        initial_soc: float | None = None,
+        initial_soc: float | str | None = None,
         inputs: dict[str, float] | None = None,
         solver: Any = None,
         calc_esoh: bool | None = None,
         save_at_cycles: int | list[int] | None = None,
         direction: str | None = None,
+        t_interp: Any = None,
         project_id: str | None = None,
         force_rerun: bool = False,
         timeout: float = 600,
@@ -1064,8 +1065,9 @@ class SimulationClient:
         t_eval : array-like, optional
             Required without an experiment, starting at 0; the run lasts until its
             last value.
-        initial_soc : float, optional
-            Initial state of charge as a fraction between 0 and 1. Omitted, the run
+        initial_soc : float or str, optional
+            Initial state of charge as a fraction between 0 and 1, or a start
+            voltage such as ``"4.0 V"``, as in pybamm. Omitted, the run
             starts from the parameter set's initial concentrations, as a local
             solve does; that needs a full-cell lithium-ion model with one particle
             phase per electrode and a stoichiometry-based OCP.
@@ -1089,6 +1091,10 @@ class SimulationClient:
             With ``initial_soc``, starts each hysteresis electrode on the OCP branch
             that direction leaves it on, as in pybamm. It has no effect on a model
             without OCP hysteresis, or without ``initial_soc``.
+        t_interp : array-like, optional
+            Times to record the solution at instead of the solver's own, as in
+            pybamm; only without an experiment, where each step's ``period`` sets
+            them.
         project_id : str, optional
             Project to run in. Defaults to the client's project.
         force_rerun : bool, optional
@@ -1116,7 +1122,8 @@ class SimulationClient:
             state cannot be found from its parameter set), raised before anything
             is submitted.
         ValueError
-            If ``direction`` is not ``"charge"`` or ``"discharge"``.
+            If ``direction`` is not ``"charge"`` or ``"discharge"``, or
+            ``initial_soc`` is a string that is not a voltage such as ``"4.0 V"``.
         RuntimeError
             If the installed pybamm is not the version the server runs.
 
@@ -1138,6 +1145,7 @@ class SimulationClient:
             calc_esoh=calc_esoh,
             save_at_cycles=save_at_cycles,
             direction=direction,
+            t_interp=t_interp,
             project_id=project_id,
             force_rerun=force_rerun,
             timeout=timeout,
@@ -1149,12 +1157,13 @@ class SimulationClient:
         simulations: list[Any],
         t_eval: Any = None,
         *,
-        initial_soc: float | None = None,
+        initial_soc: float | str | None = None,
         inputs: dict[str, float] | list[dict[str, float]] | None = None,
         solver: Any = None,
         calc_esoh: bool | None = None,
         save_at_cycles: int | list[int] | None = None,
         direction: str | None = None,
+        t_interp: Any = None,
         project_id: str | None = None,
         force_rerun: bool = False,
         timeout: float = 600,
@@ -1175,7 +1184,7 @@ class SimulationClient:
             ``inputs``.
         t_eval : array-like, optional
             As in :meth:`submit`, for every run.
-        initial_soc : float, optional
+        initial_soc : float or str, optional
             As in :meth:`submit`, for every run.
         inputs : dict or list of dict, optional
             Values for ``"[input]"`` parameters: one dict for every run, or a list
@@ -1187,6 +1196,8 @@ class SimulationClient:
         save_at_cycles : int or list of int, optional
             As in :meth:`submit`, for every run.
         direction : {"charge", "discharge"}, optional
+            As in :meth:`submit`, for every run.
+        t_interp : array-like, optional
             As in :meth:`submit`, for every run.
         project_id : str, optional
             Project to run in. Defaults to the client's project.
@@ -1205,7 +1216,9 @@ class SimulationClient:
         Raises
         ------
         ValueError
-            If ``inputs`` is a list whose length is not the number of simulations.
+            If ``inputs`` is a list whose length is not the number of simulations,
+            or ``initial_soc`` is a string that is not a voltage such as
+            ``"4.0 V"``.
         NotImplementedError
             If any run uses something the server cannot run as described; nothing
             is submitted then.
@@ -1247,6 +1260,7 @@ class SimulationClient:
                     calc_esoh=calc_esoh,
                     save_at_cycles=save_at_cycles,
                     direction=direction,
+                    t_interp=t_interp,
                 )
                 for simulation, run_inputs in zip(simulations, per_run, strict=True)
             ],

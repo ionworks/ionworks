@@ -43,12 +43,13 @@ class Run:
 
     simulation: pybamm.Simulation
     t_eval: Sequence[float] | None = None
-    initial_soc: float | None = None
+    initial_soc: float | str | None = None
     inputs: Mapping[str, float] | None = None
     solver: pybamm.BaseSolver | None = None
     calc_esoh: bool | None = None
     save_at_cycles: int | list[int] | None = None
     direction: str | None = None
+    t_interp: Sequence[float] | None = None
 
 
 @dataclass(frozen=True)
@@ -79,12 +80,13 @@ def submit(
     simulation: pybamm.Simulation,
     t_eval: Sequence[float] | None = None,
     *,
-    initial_soc: float | None = None,
+    initial_soc: float | str | None = None,
     inputs: Mapping[str, float] | None = None,
     solver: pybamm.BaseSolver | None = None,
     calc_esoh: bool | None = None,
     save_at_cycles: int | list[int] | None = None,
     direction: str | None = None,
+    t_interp: Sequence[float] | None = None,
     project_id: str | None = None,
     force_rerun: bool = False,
     timeout: float = 600,
@@ -102,6 +104,7 @@ def submit(
             calc_esoh=calc_esoh,
             save_at_cycles=save_at_cycles,
             direction=direction,
+            t_interp=t_interp,
         ),
         project_id,
         force_rerun=force_rerun,
@@ -133,6 +136,8 @@ def submit_batch(
     """
     if not runs:
         return []
+    for run in runs:
+        _check_initial_soc(run.initial_soc)
     project_id = cast(str, resolve_project_id(client, project_id))
     # A sweep repeats one simulation: resolve its model and parameters once.
     distinct = {(id(r.simulation), id(r.solver)): r for r in runs}
@@ -231,6 +236,37 @@ def _model_part(
     )
 
 
+def _check_initial_soc(initial_soc: object) -> None:
+    """Refuse an ``initial_soc`` pybamm would not read, before anything is uploaded.
+
+    Raises
+    ------
+    NotImplementedError
+        If ``initial_soc`` is neither None, a number nor a string.
+    ValueError
+        If it is a string that is not a voltage such as ``"4.0 V"``, as in pybamm.
+    """
+    if isinstance(initial_soc, bool) or not isinstance(
+        initial_soc, Number | str | None
+    ):
+        raise NotImplementedError(
+            f"{translate._POC_LIMIT} a numeric initial_soc (a fraction between 0 "
+            f"and 1) or a voltage such as '4.0 V'; got {initial_soc!r}."
+        )
+    if isinstance(initial_soc, str):
+        # pybamm reads a string as a voltage: a number followed by "V".
+        text = initial_soc.strip()
+        try:
+            if not text.endswith("V"):
+                raise ValueError
+            float(text[:-1])
+        except ValueError:
+            raise ValueError(
+                "initial_soc must be a float between 0 and 1, or a voltage as a "
+                f"string ending in 'V' such as '4.0 V'; got {initial_soc!r}."
+            ) from None
+
+
 def _prepare(
     client: Any,
     run: Run,
@@ -242,13 +278,8 @@ def _prepare(
     """Translate one run into a ``protocol`` config, refusing what cannot run."""
     simulation, t_eval, inputs = run.simulation, run.t_eval, run.inputs
     initial_soc = run.initial_soc
-    if initial_soc is not None and (
-        not isinstance(initial_soc, Number) or isinstance(initial_soc, bool)
-    ):
-        raise NotImplementedError(
-            f"{translate._POC_LIMIT} a numeric initial_soc (a fraction between 0 "
-            f"and 1); got {initial_soc!r}."
-        )
+    _check_initial_soc(initial_soc)
+    voltage = isinstance(initial_soc, str)
     # pybamm reads direction only when setting the initial SOC.
     hysteresis = (
         None
@@ -262,28 +293,39 @@ def _prepare(
     parameter_values = translate.apply_inputs(
         simulation._unprocessed_parameter_values, inputs
     )
-    if initial_soc is None:
-        initial_soc = translate.parameter_set_soc(
-            simulation._unprocessed_model, parameter_values
-        )
     experiment = getattr(simulation, "experiment", None)
     if experiment is None and run.save_at_cycles is not None:
         raise ValueError(
             "'save_at_cycles' option can only be used if simulating an Experiment"
         )
-    period = translate.experiment_period(experiment)
     model = simulation._unprocessed_model
-    protocol = translate.protocol_text(experiment, t_eval, parameter_values, model)
+    temperature = translate.temperatures(parameter_values, experiment, model)[0]
+    if initial_soc is None or voltage:
+        # The cell starts at the first step's temperature, both locally and on the
+        # server, and an MSMR start state depends on it.
+        start = parameter_values.copy()
+        start.update(
+            {"Initial temperature [K]": temperature + 273.15},
+            check_already_exists=False,
+        )
+        if voltage:  # The server takes an SOC: send the one the voltage sets.
+            start = start.set_initial_state(
+                initial_soc, run.direction, model.param, False, model.options
+            )
+        initial_soc = translate.parameter_set_soc(
+            model, start, voltage=run.initial_soc if voltage else None
+        )
+    protocol = translate.protocol_text(
+        experiment, t_eval, parameter_values, model, t_interp=run.t_interp
+    )
     payload: dict[str, Any] = {
         "parameterized_model": part.parameterized_model,
         "protocol_experiment": {
             "protocol": protocol,
-            "name": translate.protocol_name(experiment, protocol),
+            "name": translate.protocol_name(experiment, t_eval, parameter_values),
         },
         "experiment_parameters": {
-            "Temperature [°C]": translate.temperatures(
-                parameter_values, experiment, model
-            )[0],
+            "Temperature [°C]": temperature,
             "Initial SOC [%]": float(initial_soc) * 100,
         },
         "project_id": project_id,
@@ -300,7 +342,7 @@ def _prepare(
         payload["simulation_settings"] = part.settings
     if simulation._output_variables:
         payload["extra_variables"] = list(simulation._output_variables)
-    solution: dict[str, Any] = {"period": period, "experiment": experiment is not None}
+    solution: dict[str, Any] = {"experiment": experiment is not None}
     if experiment is not None:
         solution["model"] = simulation._unprocessed_model
         solution["esoh_solver"] = _esoh_solver(simulation, run.calc_esoh)

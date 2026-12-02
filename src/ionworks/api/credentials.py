@@ -169,11 +169,13 @@ def _config_lock() -> Iterator[None]:
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / ".lock"
         deadline = time.monotonic() + _LOCK_TIMEOUT_SECONDS
+        denied: PermissionError | None = None
         while True:
             try:
                 fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
                 break
             except FileExistsError:
+                denied = None
                 try:
                     if time.time() - path.stat().st_mtime > _STALE_LOCK_SECONDS:
                         path.unlink(missing_ok=True)
@@ -183,12 +185,20 @@ def _config_lock() -> Iterator[None]:
                 except PermissionError:
                     # Windows: the holder still has it open, so it is not stale.
                     pass
-                if time.monotonic() > deadline:
-                    raise TimeoutError(
-                        f"Another ionworks process is saving its login ({path}). "
-                        "Try again, or delete that file if no other one is running."
-                    ) from None
-                time.sleep(0.05)
+            except PermissionError as exc:
+                # Windows: creating over a lock still pending deletion is ACCESS_DENIED.
+                if sys.platform != "win32":
+                    raise
+                denied = exc
+            if time.monotonic() > deadline:
+                # Refused to the end, not held: report the real cause, not a busy lock.
+                if denied is not None:
+                    raise denied
+                raise TimeoutError(
+                    f"Another ionworks process is saving its login ({path}). "
+                    "Try again, or delete that file if no other one is running."
+                ) from None
+            time.sleep(0.05)
         _held.depth = 1
         try:
             yield

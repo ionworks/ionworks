@@ -26,7 +26,7 @@ class BatchStudy(pybamm.BatchStudy):
         save_at_cycles: Any = None,
         calc_esoh: bool = True,
         starting_solution: Any = None,
-        initial_soc: float | None = None,
+        initial_soc: float | str | None = None,
         t_interp: Any = None,
         **kwargs: Any,
     ) -> None:
@@ -43,13 +43,16 @@ class BatchStudy(pybamm.BatchStudy):
             Used by runs the study gives no solver of their own.
         save_at_cycles : int or list of int, optional
             Which cycles each run's solution keeps, as in pybamm.
-        starting_solution, t_interp
-            Not supported on Ionworks yet; raise ``NotImplementedError`` when set.
+        t_interp : array-like, optional
+            Times to record each run at, as in :meth:`Simulation.solve`.
+        starting_solution
+            Not supported on Ionworks yet; raises ``NotImplementedError`` when set.
         calc_esoh : bool, optional
             Whether each run's ``summary_variables`` include the eSOH variables, as
             in pybamm. Defaults to True.
-        initial_soc : float, optional
-            Initial state of charge as a fraction between 0 and 1, for every run.
+        initial_soc : float or str, optional
+            Initial state of charge as a fraction between 0 and 1, or a start
+            voltage such as ``"4.0 V"``, for every run.
             Omitted, each run starts from its parameter set's initial
             concentrations, as in :meth:`Simulation.solve`.
         **kwargs
@@ -72,10 +75,7 @@ class BatchStudy(pybamm.BatchStudy):
         inputs = kwargs.pop("inputs", None)
         direction = kwargs.pop("direction", None)
         kwargs.pop("showprogress", None)
-        named = {
-            "starting_solution": starting_solution,
-            "t_interp": t_interp,
-        }
+        named = {"starting_solution": starting_solution}
         _check_remote_solve(
             "BatchStudy.solve",
             [*kwargs, *(name for name, value in named.items() if value is not None)],
@@ -95,6 +95,7 @@ class BatchStudy(pybamm.BatchStudy):
             calc_esoh=calc_esoh,
             save_at_cycles=save_at_cycles,
             direction=direction,
+            t_interp=t_interp,
         )
         for sim, solution in zip(self.sims, solutions, strict=True):
             sim._solution = solution

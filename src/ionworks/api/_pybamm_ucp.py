@@ -105,14 +105,37 @@ def needs_protocol(experiment: pybamm.Experiment, ambient: float) -> bool:
     Returns
     -------
     bool
-        True for a termination, a profile or scheduled step, or a step at its own
-        temperature.
+        True for a termination, a profile or scheduled step, a step at its own
+        temperature, a step not written as text, a power step ending on a voltage
+        without an operator, a current cut-off with one, or a recording interval
+        (``period``).
     """
     return bool(experiment.termination) or any(
         is_profile_step(step)
+        or not step.description
+        or _power_to_voltage(step)
+        or _signed_current_end(step)
+        or step.period is not None
         or step.start_time is not None
         or step_temperature(step, ambient) != ambient
         for step in experiment.steps
+    )
+
+
+def _power_to_voltage(step: Any) -> bool:
+    """Whether a power step ends on a voltage whose operator comes from its direction."""
+    return type(step).__name__ == "Power" and any(
+        type(term).__name__ == "VoltageTermination" and term.operator is None
+        for term in step.termination
+    )
+
+
+def _signed_current_end(step: Any) -> bool:
+    """Whether a step ends on a current with an operator, which pybamm compares by
+    sign and the server's text parser by magnitude."""
+    return any(
+        type(term).__name__ == "CurrentTermination" and term.operator is not None
+        for term in step.termination
     )
 
 
@@ -147,8 +170,9 @@ def experiment_protocol(
         The run's starting temperature in °C; when it differs from ``ambient`` the
         protocol opens by ramping to ``ambient``.
     cells_in_series : float, optional
-        Cells in series, since pybamm compares a voltage termination with the
-        battery voltage and the engine reads the cell voltage.
+        Cells in series, since pybamm compares voltage terminations and step
+        voltage cut-offs with the battery voltage and the engine reads the cell
+        voltage.
 
     Returns
     -------
@@ -159,8 +183,9 @@ def experiment_protocol(
     Raises
     ------
     NotImplementedError
-        If a step is neither a text step nor a current or power profile, or a
-        step's termination has no UCP equivalent.
+        If a step is neither a constant current, C-rate, power, voltage or rest step
+        nor a current or power profile, or a step's termination has no UCP
+        equivalent.
     """
     drive_cycles: dict[str, list[list[float]]] = {}
     keys = [_step_key(step) for step in experiment.steps]
@@ -178,15 +203,14 @@ def experiment_protocol(
             step = steps[key]
             if is_profile_step(step):
                 if key not in profiles:
-                    profiles[key] = _profile_step(step, drive_cycles)
+                    profiles[key] = _profile_step(step, drive_cycles, cells_in_series)
                 converted.append(profiles[key])
-            elif not getattr(step, "description", None):
-                raise NotImplementedError(
-                    f"{_POC_LIMIT} experiment steps written as text or as a current "
-                    f"or power profile; got {step!r}."
-                )
             else:
-                converted.append(_text_step(step, previous))
+                converted.append(_text_step(step, previous, cells_in_series))
+            if step.period is not None:
+                ((kind, params),) = converted[-1].items()
+                resolution = {"period": float(step.period)}
+                converted[-1] = {kind: {**params, "resolution": resolution}}
             previous.append(converted[-1])
         if limit is not None:
             converted = _track_minimum_voltage(converted, limit)
@@ -417,7 +441,36 @@ def _step_key(step: Any) -> Any:
         float(step.duration),
         repr(step.termination),
         step.temperature,
+        step.period,
     )
+
+
+def check_t_interp(t_interp: Any, duration: float) -> list[float]:
+    """Return ``t_interp`` sorted, refusing times outside ``[0, duration]`` as pybamm
+    does.
+
+    Raises
+    ------
+    pybamm.SolverError
+        If a time is negative or past ``duration``.
+    """
+    import pybamm
+
+    times = np.unique(np.asarray(t_interp, dtype=float))
+    if times.size and (times[0] < 0 or times[-1] > duration):
+        raise pybamm.SolverError(
+            f"t_interp values must lie within the t_eval range [0, {duration}]; got "
+            f"{times[0]} to {times[-1]}."
+        )
+    return times.tolist()
+
+
+def with_t_interp(protocol: dict[str, Any], t_interp: list[float]) -> dict[str, Any]:
+    """Return ``protocol`` with its last step, the solve, recording at ``t_interp``."""
+    *opening, last = protocol["steps"]
+    ((kind, params),) = last.items()
+    step = {kind: {**params, "resolution": {"t_interp": t_interp}}}
+    return {**protocol, "steps": [*opening, step]}
 
 
 def plain_solve_protocol(
@@ -425,24 +478,28 @@ def plain_solve_protocol(
     duration: float,
     lower_cutoff: float,
     upper_cutoff: float,
+    ramp_to: float | None = None,
 ) -> dict[str, Any]:
-    """Convert a plain solve under an interpolated current to a UCP protocol dict.
+    """Convert a plain solve to a UCP protocol dict.
 
     Parameters
     ----------
-    current : pybamm.Symbol
-        ``Current function [A]``; only an interpolant over time is accepted.
+    current : float or pybamm.Symbol
+        ``Current function [A]``: a constant, or an interpolant over time.
     duration : float
         The last ``t_eval`` time, in seconds.
     lower_cutoff, upper_cutoff : float
         The parameter set's voltage cut-offs, which end a local solve and are
         written into the step because the protocol engine does not apply the
         model's voltage events.
+    ramp_to : float, optional
+        The ambient temperature in °C, when the cell starts elsewhere; the protocol
+        then opens by ramping to it.
 
     Returns
     -------
     dict[str, Any]
-        A one-step protocol with its profile under ``drive_cycles``.
+        A one-step protocol, after any ramp, with a profile under ``drive_cycles``.
 
     Raises
     ------
@@ -452,6 +509,26 @@ def plain_solve_protocol(
     """
     import pybamm
 
+    opening = [] if ramp_to is None else [_ramp(ramp_to)]
+    if isinstance(current, Number):
+        if current == 0:
+            step = {"Rest": {"duration": duration, "ends": []}}
+        else:
+            kind, end = (
+                ("Discharge", f"Voltage < {lower_cutoff}")
+                if current > 0
+                else ("Charge", f"Voltage > {upper_cutoff}")
+            )
+            value = abs(float(current))
+            step = {
+                kind: {
+                    "mode": "Current",
+                    "value": value,
+                    "duration": duration,
+                    "ends": [end],
+                }
+            }
+        return {"steps": [*opening, step]}
     if (
         not isinstance(current, pybamm.Interpolant)
         or len(current.children) != 1
@@ -489,7 +566,7 @@ def plain_solve_protocol(
         [f"Voltage < {lower_cutoff}", f"Voltage > {upper_cutoff}"],
         drive_cycles,
     )
-    return {"steps": [step], "drive_cycles": drive_cycles}
+    return {"steps": [*opening, step], "drive_cycles": drive_cycles}
 
 
 def protocol_json(protocol: dict[str, Any]) -> str:
@@ -537,7 +614,7 @@ def _drive_cycle_step(
 
 
 def _profile_step(
-    step: Any, drive_cycles: dict[str, list[list[float]]]
+    step: Any, drive_cycles: dict[str, list[list[float]]], cells_in_series: float
 ) -> dict[str, Any]:
     """Convert a profile step to a ``DriveCycle`` step, storing its data."""
     mode = type(step).__name__
@@ -548,11 +625,11 @@ def _profile_step(
         )
     # pybamm has already repeated the profile to cover a longer duration, the way
     # it runs it; the interpolant holds exactly what is solved.
-    ends = [_profile_end(term, step) for term in step.termination]
+    ends = [_profile_end(term, step, cells_in_series) for term in step.termination]
     return _drive_cycle_step(step.value, mode, float(step.duration), ends, drive_cycles)
 
 
-def _profile_end(term: Any, step: Any) -> str:
+def _profile_end(term: Any, step: Any, cells_in_series: float) -> str:
     """A profile step's termination as a UCP end string."""
     import pybamm
 
@@ -568,11 +645,18 @@ def _profile_end(term: Any, step: Any) -> str:
             f"{_POC_LIMIT} profile steps ending on a voltage with an explicit '<' or "
             f"'>' (e.g. termination='< 2.5 V'); step {step!r} has {term!r}."
         )
-    return f"Voltage {term.operator} {term.value}"
+    return f"Voltage {term.operator} {term.value / cells_in_series}"
 
 
-def _text_step(step: Any, previous: list[dict[str, Any]]) -> dict[str, Any]:
-    """Convert a text step as the server's PyBaMM-text parser does."""
+def _text_step(
+    step: Any, previous: list[dict[str, Any]], cells_in_series: float
+) -> dict[str, Any]:
+    """Convert a constant-value step as the server's PyBaMM-text parser does.
+
+    A voltage cut-off is divided by the cells in series: pybamm compares it with
+    the battery voltage, the engine with the cell's. A voltage hold is not, as
+    pybamm holds the cell voltage.
+    """
     step_type = type(step).__name__.lower()
     value = getattr(step, "value", None)
     if value is not None:
@@ -616,17 +700,26 @@ def _text_step(step: Any, previous: list[dict[str, Any]]) -> dict[str, Any]:
                 f"{step!r} has {term!r}."
             )
         operator = term.operator
+        if variable == "Current" and operator is not None:
+            # pybamm compares the signed current, the engine its magnitude.
+            raise NotImplementedError(
+                f"{_POC_LIMIT} current terminations without '<' or '>' (e.g. "
+                f"termination='50 mA'); step {step!r} has {term!r}."
+            )
         if operator is None:
             if mode == "Voltage" and variable in ("Current", "C-rate"):
                 operator = "<"
-            elif mode in ("Current", "C-rate") and variable == "Voltage":
+            elif mode != "Voltage" and variable == "Voltage":
                 operator = ">" if direction == "Charge" else "<"
             else:
                 raise NotImplementedError(
                     f"{_POC_LIMIT} step terminations whose direction is implied by "
                     f"the step; give {term!r} in {step!r} an explicit '<' or '>'."
                 )
-        ends.append(f"{variable} {operator} {term.value}")
+        threshold = term.value
+        if variable == "Voltage":
+            threshold /= cells_in_series
+        ends.append(f"{variable} {operator} {threshold}")
 
     if direction == "Rest":
         return {"Rest": {"duration": duration, "ends": ends}}

@@ -28,7 +28,7 @@ class Simulation(pybamm.Simulation):
         save_at_cycles: int | list[int] | None = None,
         calc_esoh: bool | None = None,
         starting_solution: Any = None,
-        initial_soc: float | None = None,
+        initial_soc: float | str | None = None,
         direction: str | None = None,
         callbacks: Any = None,
         showprogress: bool = False,
@@ -55,8 +55,9 @@ class Simulation(pybamm.Simulation):
         calc_esoh : bool, optional
             Whether ``summary_variables`` include the eSOH variables, as in pybamm.
             Defaults to the model's ``calc_esoh``.
-        initial_soc : float, optional
-            Initial state of charge as a fraction between 0 and 1. Omitted, the run
+        initial_soc : float or str, optional
+            Initial state of charge as a fraction between 0 and 1, or a start
+            voltage such as ``"4.0 V"``, as in pybamm. Omitted, the run
             starts from the parameter set's initial concentrations, as in pybamm;
             remotely that needs a full-cell lithium-ion model with one particle
             phase per electrode and a stoichiometry-based OCP.
@@ -69,7 +70,10 @@ class Simulation(pybamm.Simulation):
             They are sent as the run's design parameters, so runs that differ only
             in their inputs share one parameterized model. A list solves once per
             entry, as pybamm does, in one batch request, and returns a list.
-        starting_solution, callbacks, t_interp : optional
+        t_interp : array-like, optional
+            Times to record the solution at instead of the solver's own, as in
+            pybamm; only without an experiment.
+        starting_solution, callbacks : optional
             Not supported remotely yet: they raise ``NotImplementedError``.
         showprogress : bool, optional
             Accepted and ignored remotely.
@@ -106,11 +110,7 @@ class Simulation(pybamm.Simulation):
                 self._solution = solutions
                 return solutions
             return super().solve(t_eval, solver, inputs=inputs, **args)
-        given = {
-            "starting_solution": starting_solution,
-            "callbacks": callbacks,
-            "t_interp": t_interp,
-        }
+        given = {"starting_solution": starting_solution, "callbacks": callbacks}
         _check_remote_solve(
             "solve", [*kwargs, *(name for name, v in given.items() if v is not None)]
         )
@@ -124,6 +124,7 @@ class Simulation(pybamm.Simulation):
                 calc_esoh,
                 save_at_cycles,
                 direction,
+                t_interp=t_interp,
             )
             return self._solution
 
@@ -139,6 +140,7 @@ class Simulation(pybamm.Simulation):
             calc_esoh=calc_esoh,
             save_at_cycles=save_at_cycles,
             direction=direction,
+            t_interp=t_interp,
             project_id=project_id,
             force_rerun=settings.force_rerun,
             timeout=settings.timeout,
@@ -164,12 +166,13 @@ def _check_remote_solve(method: str, unsupported: Iterable[str]) -> None:
 def _submit_batch(
     sims: list[pybamm.Simulation],
     t_eval: Any,
-    initial_soc: float | None,
+    initial_soc: float | str | None,
     inputs: dict | list[dict] | None,
     solver: Any = None,
     calc_esoh: bool | None = None,
     save_at_cycles: int | list[int] | None = None,
     direction: str | None = None,
+    t_interp: Any = None,
 ) -> list[RemoteSolution]:
     """Submit ``sims`` with the configured client and log each run's link."""
     client = get_client()
@@ -184,6 +187,7 @@ def _submit_batch(
         calc_esoh=calc_esoh,
         save_at_cycles=save_at_cycles,
         direction=direction,
+        t_interp=t_interp,
         project_id=project_id,
         force_rerun=settings.force_rerun,
         timeout=settings.timeout,

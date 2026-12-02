@@ -19,6 +19,7 @@ client = iw.api.Client()  # the saved login, or IONWORKS_API_KEY
 | `ionworks.api` | Client for the Ionworks API |
 | `ionworks.pipeline` | Pydantic schemas for building pipeline configurations |
 | `ionworks.data` | Reading, transforming and loading battery cycling data |
+| `ionworks.pybamm` | PyBaMM, with `Simulation.solve` running on Ionworks compute |
 | `ionworks.util` | Shared utilities |
 
 Each subpackage loads on first use, so `import ionworks` on its own is light.
@@ -37,6 +38,7 @@ Each subpackage loads on first use, so `import ionworks` on its own is light.
 ionworks login      # sign in through the browser; saves an API key and project
 ionworks whoami     # show the account, organization, project and key in use
 ionworks logout     # revoke the saved key and delete it
+ionworks skills install   # install the Ionworks agent skills (also: update, list)
 ```
 
 `ionworks login` opens the web app, where you choose an organization and project. The

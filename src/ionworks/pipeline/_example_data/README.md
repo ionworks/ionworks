@@ -8,9 +8,8 @@ docs and run as-is, with no download and no network.
 export, or read a measurement from the platform.
 
 Each one is simulated from the model its example fits, at a known parameter
-value the example's fit is checked against. The generators ship in the source
-distribution and use only the package's public dependencies; the wheel carries
-only the generated data.
+value the example's fit is checked against. The package carries only the
+generated data, not the scripts that produced it.
 
 | Dataset | Columns | Simulated from |
 |---|---|---|

@@ -55,7 +55,85 @@ class _Readable:
 
     def __getitem__(self, name: str) -> RemoteVariable:
         values = self._root._report(self._root._run_values(name), self._steps)
+        self._read[name] = None
         return RemoteVariable(self.t, values)
+
+    @property
+    def data(self) -> dict[str, np.ndarray]:
+        """Every variable read so far, by name, as ``pybamm.Solution.data``."""
+        return {name: self[name].data for name in self._read}
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        # Solutions pickled before ``_read`` existed have none.
+        self.__dict__.update({"_read": {}, **state})
+
+    def get_data_dict(
+        self,
+        variables: str | list[str] | None = None,
+        short_names: dict[str, str] | None = None,
+        cycles_and_steps: bool = True,
+    ) -> dict[str, np.ndarray]:
+        """Variables as a dict of arrays, as ``pybamm.Solution.get_data_dict``.
+
+        Only scalar variables can be read remotely; a spatial one raises
+        ``KeyError`` with the server's reason.
+
+        Parameters
+        ----------
+        variables : str or list of str, optional
+            Variables to return. Defaults to those read so far (``data``).
+        short_names : dict, optional
+            Names to use in place of variable names.
+        cycles_and_steps : bool, optional
+            Whether to add each point's ``"Cycle"`` and ``"Step"`` number, for a run
+            with cycles. Defaults to True.
+
+        Returns
+        -------
+        dict
+            The variables' values by (short) name.
+        """
+        import pybamm
+
+        if variables is not None:
+            names = [variables] if isinstance(variables, str) else variables
+            self._root._evaluate_missing(names)
+        return pybamm.Solution.get_data_dict(
+            self, variables, short_names, cycles_and_steps
+        )
+
+    def save_data(
+        self,
+        filename: Any = None,
+        variables: str | list[str] | None = None,
+        to_format: str = "pickle",
+        short_names: dict[str, str] | None = None,
+    ) -> str | None:
+        """Save variables' values, as ``pybamm.Solution.save_data``.
+
+        Parameters
+        ----------
+        filename : str or path-like, optional
+            File to write. Needed for pickle and matlab; csv and json return a
+            string without one.
+        variables : str or list of str, optional
+            Variables to save. Defaults to those read so far (``data``).
+        to_format : str, optional
+            ``"pickle"`` (default), ``"matlab"``, ``"csv"`` or ``"json"``.
+        short_names : dict, optional
+            Names to use in place of variable names; matlab needs names of letters,
+            digits and underscores only.
+
+        Returns
+        -------
+        str or None
+            The csv or json text when ``filename`` is None, otherwise None.
+        """
+        import pybamm
+
+        return pybamm.Solution.save_data(
+            self, filename, variables, to_format, short_names
+        )
 
     def plot(self, output_variables: list[str] | None = None, show: bool = True) -> Any:
         """Plot scalar variables against time, one panel each.
@@ -164,6 +242,7 @@ class RemoteSolution(_Readable):
         planned_cycles: int | None = None,
     ) -> None:
         self._root = self
+        self._read: dict[str, None] = {}
         self._client = client
         self.simulation_id = simulation_id
         self._period = period
@@ -229,7 +308,7 @@ class RemoteSolution(_Readable):
             Attributes from ``__getstate__``, or from a pickle made before batches,
             which has no ``_settled``.
         """
-        self.__dict__.update({"_settled": False, **state})
+        super().__setstate__({"_settled": False, **state})
         self._ahead = None
         self._batch = _Batch([self])
 
@@ -703,6 +782,7 @@ class RemoteSubSolution(_Readable):
     def __init__(self, run: RemoteSolution, steps: slice, *, cycle: bool) -> None:
         self._root = run
         self._steps = steps
+        self._read: dict[str, None] = {}
         #: Always empty, as on pybamm's cycle and step solutions.
         self.cycles: list[RemoteSubSolution] = []
         if cycle:

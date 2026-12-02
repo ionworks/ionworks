@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 import functools
 import inspect
+import math
 from numbers import Number
 from typing import TYPE_CHECKING, Any
 
@@ -144,8 +145,8 @@ def temperatures(
     """Return the run's starting temperature and its ambient temperature, in °C.
 
     The server starts the cell and the ambient at one temperature, sent as the
-    ``Temperature [°C]`` experiment parameter; an experiment that starts the cell
-    elsewhere opens by moving the ambient (see ``_pybamm_ucp``). As in pybamm, an
+    ``Temperature [°C]`` experiment parameter; a run that starts the cell elsewhere
+    opens by moving the ambient (see ``_pybamm_ucp``). As in pybamm, an
     experiment whose steps all set one temperature runs at it, and a first step
     with a temperature starts the cell at it.
 
@@ -168,8 +169,7 @@ def temperatures(
     Raises
     ------
     NotImplementedError
-        If a temperature is not a constant, or a run without an experiment starts
-        the cell away from the ambient temperature in a model that reads it.
+        If a temperature is not a constant.
     """
     values = {}
     for key in ("Initial temperature [K]", "Ambient temperature [K]"):
@@ -196,13 +196,6 @@ def temperatures(
         initial = ucp.step_temperature(steps[0], initial)
     if model is not None and not _reads_initial_temperature(model):
         initial = ambient
-    if experiment is None and initial != ambient:
-        raise NotImplementedError(
-            f"{_POC_LIMIT} a solve without an experiment only when 'Initial "
-            "temperature [K]' and 'Ambient temperature [K]' are equal, or the model "
-            f"is isothermal; got {initial} °C and {ambient} °C. Use a "
-            "pybamm.Experiment, or set both to the temperature you want."
-        )
     return initial, ambient
 
 
@@ -210,13 +203,16 @@ def _reads_initial_temperature(model: pybamm.BaseModel) -> bool:
     """Whether a model's run depends on ``Initial temperature [K]``.
 
     An isothermal cell sits at the ambient temperature and never reads it, unless an
-    electrode is composite: its initial state splits the lithium between the phases
-    at that temperature.
+    electrode is composite, whose initial state splits the lithium between the phases
+    at that temperature, or MSMR, whose initial concentrations are set from initial
+    voltages at that temperature.
     """
     options = getattr(model, "options", None) or {}
     phases = options.get("particle phases", "1")
-    return options.get("thermal") != "isothermal" or any(
-        p != "1" for p in (phases if isinstance(phases, tuple) else (phases,))
+    return (
+        options.get("thermal") != "isothermal"
+        or options.get("open-circuit potential") == "MSMR"
+        or any(p != "1" for p in (phases if isinstance(phases, tuple) else (phases,)))
     )
 
 
@@ -225,6 +221,8 @@ def protocol_text(
     t_eval: Sequence[float] | None,
     parameter_values: pybamm.ParameterValues,
     model: pybamm.BaseModel | None = None,
+    *,
+    t_interp: Sequence[float] | None = None,
 ) -> str:
     """Express what the simulation runs as PyBaMM experiment text.
 
@@ -247,13 +245,16 @@ def protocol_text(
         temperatures and the cells in series.
     model : pybamm.BaseModel, optional
         The model, read for whether it uses the initial temperature.
+    t_interp : sequence of float, optional
+        Times a plain solve records at, sent as its step's ``resolution.t_interp``.
 
     Returns
     -------
     str
         Experiment text: a list of cycle tuples (runs of identical ones as
         ``[(...)] * N``), or a single step for a plain solve. A run with what text
-        cannot carry (a profile, termination, scheduled step or step temperature)
+        cannot carry (a profile, termination, scheduled step, step temperature,
+        cells in series, a cell starting away from the ambient, or ``t_interp``)
         gets UCP JSON instead (see ``_pybamm_ucp``).
 
     Raises
@@ -262,25 +263,33 @@ def protocol_text(
         If there is neither an experiment nor ``t_eval``.
     NotImplementedError
         If the current is neither constant nor a linear interpolant over time, or a
-        step is neither text nor a current or power profile.
+        step has no UCP equivalent.
     """
     if experiment is not None:
+        if t_interp is not None:
+            raise NotImplementedError(
+                f"{_POC_LIMIT} t_interp only without an experiment; set each "
+                "step's period instead, e.g. '... (10 second period)'."
+            )
         ucp.check_termination(experiment)
         initial, ambient = temperatures(parameter_values, experiment, model)
-        if ucp.needs_protocol(experiment, ambient) or initial != ambient:
-            cells = "Number of cells connected in series to make a battery"
+        cells = float(
+            parameter_values.get(
+                "Number of cells connected in series to make a battery", 1
+            )
+        )
+        # The server's text parser compares voltage cut-offs with the cell voltage,
+        # where pybamm compares them with the battery's.
+        if ucp.needs_protocol(experiment, ambient) or initial != ambient or cells != 1:
             return ucp.protocol_json(
                 ucp.experiment_protocol(
-                    experiment,
-                    ambient=ambient,
-                    initial=initial,
-                    cells_in_series=float(parameter_values.get(cells, 1)),
+                    experiment, ambient=ambient, initial=initial, cells_in_series=cells
                 )
             )
         lines = []
         for step in experiment.steps:
-            description = getattr(step, "description", None)
-            if not description or '"' in description:
+            description = step.description
+            if '"' in description:
                 raise NotImplementedError(
                     f"{_POC_LIMIT} experiment steps written as text without "
                     f"quotes; got {step!r}."
@@ -307,17 +316,37 @@ def protocol_text(
             "and select the times you need from the solution."
         )
     duration = float(t_eval[-1])
+    # An empty t_interp leaves pybamm's adaptive points, as no t_interp does.
+    times = ucp.check_t_interp(t_interp, duration) if t_interp is not None else None
+    times = times or None
+    initial, ambient = temperatures(parameter_values, None, model)
     current = _required(parameter_values, "Current function [A]")
-    if not isinstance(current, Number):
-        return ucp.protocol_json(
-            ucp.plain_solve_protocol(
-                current,
-                duration,
-                _required(parameter_values, "Lower voltage cut-off [V]"),
-                _required(parameter_values, "Upper voltage cut-off [V]"),
-            )
+    if times is not None and not isinstance(current, Number):
+        # The engine stops at every point of the profile, which a local plain
+        # solve does not, so the recorded points would differ.
+        raise NotImplementedError(
+            f"{_POC_LIMIT} t_interp only under a constant 'Current function "
+            "[A]'. Use a pybamm.Experiment with pybamm.step.current(...) and a "
+            "period instead."
         )
-    current = float(current)
+    if isinstance(current, Number) and initial == ambient and times is None:
+        return _plain_step_text(float(current), duration, parameter_values)
+    protocol = ucp.plain_solve_protocol(
+        current,
+        duration,
+        _required(parameter_values, "Lower voltage cut-off [V]"),
+        _required(parameter_values, "Upper voltage cut-off [V]"),
+        ramp_to=None if initial == ambient else ambient,
+    )
+    if times is not None:
+        protocol = ucp.with_t_interp(protocol, times)
+    return ucp.protocol_json(protocol)
+
+
+def _plain_step_text(
+    current: float, duration: float, parameter_values: pybamm.ParameterValues
+) -> str:
+    """A plain solve under a constant current as one experiment step."""
     # The server's protocol engine does not apply the model's voltage-limit events,
     # so the cut-off a local solve would stop at is written into the step.
     if current > 0:
@@ -333,30 +362,41 @@ def protocol_text(
 _MAX_NAME = 100
 
 
-def protocol_name(experiment: pybamm.Experiment | None, protocol: str) -> str:
+def protocol_name(
+    experiment: pybamm.Experiment | None,
+    t_eval: Sequence[float] | None = None,
+    parameter_values: pybamm.ParameterValues | None = None,
+) -> str:
     """Name a protocol after what it does, e.g. ``"Discharge at 1C …; Rest … × 100"``.
 
     Parameters
     ----------
     experiment : pybamm.Experiment or None
         The simulation's experiment, if any.
-    protocol : str
-        The text from :func:`protocol_text`, used as is for a plain solve under a
-        constant current.
+    t_eval : sequence of float, optional
+        Times passed to a plain ``solve``, whose last one is its step's duration.
+    parameter_values : pybamm.ParameterValues, optional
+        A plain solve's parameter values, read for its current.
 
     Returns
     -------
     str
         The first cycle's steps joined by ``"; "``, with ``× N`` when every cycle is
-        that one, or the cycle count otherwise; at most ``_MAX_NAME`` characters.
+        that one, or the cycle count otherwise; a plain solve's one step; at most
+        ``_MAX_NAME`` characters.
     """
     if experiment is None:
-        # A plain solve's protocol is its one step's text, unless it is UCP JSON.
-        name = "Current profile (pybamm)" if protocol.startswith("{") else protocol
+        current = _required(parameter_values, "Current function [A]")
+        if isinstance(current, Number):
+            name = _plain_step_text(float(current), float(t_eval[-1]), parameter_values)
+        else:
+            name = "Current profile (pybamm)"
     else:
         lengths = list(experiment.cycle_lengths)
         steps = [
-            ucp.profile_name(step) if ucp.is_profile_step(step) else step.description
+            ucp.profile_name(step)
+            if ucp.is_profile_step(step)
+            else step.description or str(step)
             for step in experiment.steps
         ]
         first = steps[: lengths[0]]
@@ -380,48 +420,6 @@ def _required(parameter_values: pybamm.ParameterValues, name: str) -> Any:
             f"defines {name!r}. Use a pybamm.Experiment instead."
         )
     return parameter_values[name]
-
-
-def experiment_period(
-    experiment: pybamm.Experiment | None,
-) -> float | list[list[float | None]] | None:
-    """Return the recording interval the experiment steps ask for, in seconds.
-
-    The server samples at its own interval; a requested one is applied afterwards
-    by resampling the result (``RemoteSolution``).
-
-    Parameters
-    ----------
-    experiment : pybamm.Experiment or None
-        The simulation's experiment, if any.
-
-    Returns
-    -------
-    float, list of list of float or None, or None
-        The period every step shares; None when no step sets one. When steps differ,
-        one list per experiment cycle with one entry per step, None for a step that
-        sets no period.
-
-    Raises
-    ------
-    NotImplementedError
-        If steps differ in period in an experiment with scheduled steps.
-    """
-    if experiment is None:
-        return None
-    periods = [None if s.period is None else float(s.period) for s in experiment.steps]
-    if len(set(periods)) == 1:
-        return periods[0]
-    if any(step.start_time is not None for step in experiment.steps):
-        # The rest up to a scheduled step can be a step of its own on Ionworks, so
-        # the stored steps cannot be matched to the experiment's.
-        raise NotImplementedError(
-            f"{_POC_LIMIT} different recording intervals (period) on different steps "
-            "only in an experiment without scheduled steps (start_time). Pass "
-            "pybamm.Experiment(..., period=...) instead."
-        )
-    flat = iter(periods)
-    return [[next(flat) for _ in range(n)] for n in experiment.cycle_lengths]
 
 
 def apply_inputs(
@@ -486,15 +484,20 @@ def apply_inputs(
 
 
 def parameter_set_soc(
-    model: pybamm.BaseModel, parameter_values: pybamm.ParameterValues
+    model: pybamm.BaseModel,
+    parameter_values: pybamm.ParameterValues,
+    *,
+    voltage: str | None = None,
 ) -> float:
     """Return the state of charge of the parameter set's initial concentrations.
 
     A local solve without ``initial_soc`` starts from those concentrations. The
-    server starts from an SOC, which it turns into both electrodes' stoichiometries
-    by the electrode state-of-health relation; the parameter set's cyclable lithium
-    puts its own initial state on that relation, so the SOC of the negative
-    electrode's stoichiometry reproduces both electrodes.
+    server starts from an SOC, which pybamm's ``set_initial_state`` turns into
+    concentrations. The SOC moves the lithium in the working electrode of a
+    half-cell, and in the negative electrode otherwise, linearly between its
+    amounts at 0% and 100%, so the parameter set's amount fixes the SOC. The
+    concentrations that SOC sets must then match the parameter set's in every
+    electrode phase, or no SOC reproduces the local start state.
 
     Parameters
     ----------
@@ -502,6 +505,9 @@ def parameter_set_soc(
         The model to be solved, whose options decide the electrode SOH relation.
     parameter_values : pybamm.ParameterValues
         Parameter values without input parameters.
+    voltage : str, optional
+        The start voltage (e.g. ``"4.0 V"``) that set ``parameter_values``'s
+        initial state, named in the error if that state is out of range.
 
     Returns
     -------
@@ -511,47 +517,76 @@ def parameter_set_soc(
     Raises
     ------
     NotImplementedError
-        If the model is not a full-cell lithium-ion model with one particle phase
-        and a stoichiometry-based OCP (e.g. half-cell, composite or MSMR), the
-        parameter set lacks what the electrode SOH calculation needs, or the
-        initial state lies outside 0 to 100% SOC.
+        If the model is not a lithium-ion model, the parameter set lacks what the
+        electrode SOH calculation needs, the initial state lies outside 0 to 100%
+        SOC, or no SOC reproduces it (e.g. the phases of a composite electrode are
+        not in equilibrium, or an MSMR model's initial temperature differs from
+        its reference temperature).
     """
     import pybamm
-    from pybamm.models.full_battery_models.lithium_ion.util import (
-        _initial_state_variant,
-    )
 
     advice = "Pass initial_soc to solve() to choose the start state."
-    if not isinstance(model, pybamm.lithium_ion.BaseModel) or (
-        _initial_state_variant(model.options) != "standard"
-    ):
+    if not isinstance(model, pybamm.lithium_ion.BaseModel):
         raise NotImplementedError(
             f"{_POC_LIMIT} starting from the parameter set's initial concentrations "
-            "only for full-cell lithium-ion models with one particle phase per "
-            f"electrode and no MSMR OCP. {advice}"
+            f"only for lithium-ion models. {advice}"
         )
     param = model.param
-    negative = param.n.prim
+    half_cell = model.options["working electrode"] == "positive"
+    electrode = param.p if half_cell else param.n
+    phases = [
+        domain.phase_params[phase]
+        for domain in ([param.p] if half_cell else [param.n, param.p])
+        for phase in model.options.phases[domain.domain]
+    ]
+
+    def lithium(values: pybamm.ParameterValues) -> float:
+        return float(values.evaluate(electrode.n_Li_init))
+
+    def state_at(soc: float) -> pybamm.ParameterValues:
+        return parameter_values.set_initial_state(
+            soc, param=param, options=model.options, inplace=False
+        )
+
     try:
-        x_0, x_100, _, _ = pybamm.lithium_ion.get_min_max_stoichiometries(
-            parameter_values, param=param, options=model.options
-        )
-        # The lithium-weighted average, as the electrode SOH relation counts it.
-        x_init = parameter_values.evaluate(
-            negative.n_Li_init * param.F / 3600 / negative.Q_init
-        )
-    except (KeyError, pybamm.SolverError) as exc:
+        # Probed inside the range: pybamm's composite solve is inexact at 0% SOC.
+        low, high = lithium(state_at(0.25)), lithium(state_at(0.75))
+        soc = 0.25 + 0.5 * (lithium(parameter_values) - low) / (high - low)
+        sent = state_at(min(max(soc, 0.0), 1.0))
+        mismatched = [
+            f"{phase.phase_prefactor}{phase.domain} electrode"
+            for phase in phases
+            if not math.isclose(
+                sent.evaluate(phase.c_init_av),
+                parameter_values.evaluate(phase.c_init_av),
+                rel_tol=1e-4,
+            )
+        ]
+    except (KeyError, ValueError, pybamm.SolverError) as exc:
         raise NotImplementedError(
             "Could not find the SOC of the parameter set's initial concentrations "
             f"({exc}). {advice}"
         ) from exc
-    soc = float((x_init - x_0) / (x_100 - x_0))
     if not -1e-6 <= soc <= 1 + 1e-6:
+        if voltage is None:
+            start = f"The parameter set's initial concentrations are at {soc:.1%} SOC"
+            fix = advice
+        else:
+            start = f"The start voltage initial_soc={voltage!r} is at {soc:.1%} SOC"
+            fix = "Pass a voltage between the cell's voltages at 0% and 100% SOC."
         raise NotImplementedError(
-            f"The parameter set's initial concentrations are at {soc:.1%} SOC, "
-            f"outside the 0-100% a remote solve can start from. {advice}"
+            f"{start}, outside the 0-100% a remote solve can start from. {fix}"
         )
-    return min(max(soc, 0.0), 1.0)
+    soc = min(max(soc, 0.0), 1.0)
+    if mismatched:
+        raise NotImplementedError(
+            "No initial SOC reproduces the parameter set's initial concentrations: "
+            f"at {soc:.1%} SOC, pybamm sets a different initial state in the "
+            f"{', '.join(mismatched)}. The phases of a composite electrode must be "
+            "in equilibrium, and an MSMR model's initial temperature must equal its "
+            f"reference temperature. {advice}"
+        )
+    return soc
 
 
 #: The server's cell-level hysteresis state after each pybamm ``direction``.

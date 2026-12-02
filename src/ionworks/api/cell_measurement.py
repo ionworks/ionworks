@@ -57,6 +57,11 @@ def _convert_cached_df(value: pl.DataFrame | None) -> DataFrame | None:
     return value
 
 
+def _steps_frame(content: bytes) -> DataFrame | None:
+    """A steps download as a frame; None for the empty 204 of a series with no time axis."""
+    return parquet_to_dataframe(content) if content else None
+
+
 def _as_id_list(measurement_ids: str | Iterable[str]) -> list[str]:
     """Normalise a single id string or an iterable of ids into a list."""
     if isinstance(measurement_ids, str):
@@ -578,7 +583,7 @@ class CellMeasurementClient:
                 steps = _convert_cached_df(cached["steps"])
             elif "steps" in futures:
                 try:
-                    steps = parquet_to_dataframe(futures["steps"].result())
+                    steps = _steps_frame(futures["steps"].result())
                     to_cache["steps"] = steps
                 except IonworksError:
                     # Legacy measurements created before signed-URL upload
@@ -667,10 +672,11 @@ class CellMeasurementClient:
 
         return result
 
-    def steps(self, measurement_id: str, use_cache: bool = True) -> DataFrame:
+    def steps(self, measurement_id: str, use_cache: bool = True) -> DataFrame | None:
         """Download step data via redirect.
 
-        Downloads the raw parquet file directly from storage.
+        Downloads the raw parquet file directly from storage. Returns None for a
+        measurement with no time axis, such as an OCP curve, which has no steps.
 
         Parameters
         ----------
@@ -682,16 +688,17 @@ class CellMeasurementClient:
 
         Returns
         -------
-        DataFrame
-            Step data (polars or pandas based on config).
+        DataFrame | None
+            Step data (polars or pandas based on config), or None when the
+            measurement has no steps.
         """
 
-        def fetch() -> DataFrame:
+        def fetch() -> DataFrame | None:
             content = self.client.request_raw(
                 "GET",
                 f"/cell_measurements/{measurement_id}/steps/download",
             )
-            return parquet_to_dataframe(content)
+            return _steps_frame(content)
 
         return self._cached_fetch(measurement_id, "steps", fetch, use_cache)
 
