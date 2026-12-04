@@ -8,18 +8,17 @@ from dataclasses import dataclass
 import hashlib
 import json
 from numbers import Number
-from pathlib import Path
 import threading
 import time
 from typing import TYPE_CHECKING, Any, cast
 import warnings
 
-from . import _pybamm_translate as translate
+from . import _pybamm_translate as translate, _pybamm_ucp as ucp
 from ._project_id import resolve_project_id
 from ._pybamm_models import resolve_custom_model_id, resolve_model_id
 from .errors import IonworksError
-from .pybamm_solution import RemoteSolution, link
-from .simulation import _RUNNING_STATUSES
+from .pybamm_solution import _PACKAGE_DIR, ESOH_INPUTS, RemoteSolution, link
+from .simulation import _RUNNING_STATUSES, _parse_parameters
 
 if TYPE_CHECKING:
     import pybamm
@@ -71,8 +70,6 @@ class _ModelPart:
 #: Config keys that differ between runs one batch request can carry; every other key
 #: must match for runs to share a request.
 _PER_RUN_KEYS = ("experiment_parameters", "design_parameters")
-#: Warnings skip these frames, so they point at the caller's code.
-_PACKAGE_DIR = str(Path(__file__).parents[1])
 
 
 def submit(
@@ -88,26 +85,33 @@ def submit(
     direction: str | None = None,
     t_interp: Sequence[float] | None = None,
     project_id: str | None = None,
+    study_id: str | None = None,
     force_rerun: bool = False,
+    outputs_only: bool = True,
     timeout: float = 600,
     poll_interval: float = 2,
 ) -> RemoteSolution:
     """Run a ``pybamm.Simulation`` on Ionworks; see ``SimulationClient.submit``."""
+    run = Run(
+        simulation=simulation,
+        t_eval=t_eval,
+        initial_soc=initial_soc,
+        inputs=inputs,
+        solver=solver,
+        calc_esoh=calc_esoh,
+        save_at_cycles=save_at_cycles,
+        direction=direction,
+        t_interp=t_interp,
+    )
+    _check_initial_soc(initial_soc)
+    _check_simulation(simulation)
     prepared = _prepare(
         client,
-        Run(
-            simulation=simulation,
-            t_eval=t_eval,
-            initial_soc=initial_soc,
-            inputs=inputs,
-            solver=solver,
-            calc_esoh=calc_esoh,
-            save_at_cycles=save_at_cycles,
-            direction=direction,
-            t_interp=t_interp,
-        ),
+        run,
         project_id,
+        study_id=study_id,
         force_rerun=force_rerun,
+        outputs_only=outputs_only,
     )
     response = client.simulation.protocol(prepared.payload)
     return RemoteSolution(
@@ -115,6 +119,7 @@ def submit(
         response.simulation_id,
         timeout=timeout,
         poll_interval=poll_interval,
+        project_id=project_id,
         **prepared.solution,
     )
 
@@ -124,7 +129,9 @@ def submit_batch(
     runs: Sequence[Run],
     *,
     project_id: str | None = None,
+    study_id: str | None = None,
     force_rerun: bool = False,
+    outputs_only: bool = True,
     timeout: float = 600,
     poll_interval: float = 2,
 ) -> list[RemoteSolution]:
@@ -138,15 +145,17 @@ def submit_batch(
         return []
     for run in runs:
         _check_initial_soc(run.initial_soc)
+    for simulation in {id(r.simulation): r.simulation for r in runs}.values():
+        _check_simulation(simulation)
     project_id = cast(str, resolve_project_id(client, project_id))
     # A sweep repeats one simulation: resolve its model and parameters once.
-    distinct = {(id(r.simulation), id(r.solver)): r for r in runs}
+    distinct = {_part_key(r): r for r in runs}
     with ThreadPoolExecutor(max_workers=min(8, len(runs))) as pool:
         parts = dict(
             zip(
                 distinct,
                 pool.map(
-                    lambda r: _model_part(client, r.simulation, r.solver, project_id),
+                    lambda r: _model_part(client, r, project_id),
                     distinct.values(),
                 ),
                 strict=True,
@@ -158,8 +167,10 @@ def submit_batch(
                     client,
                     r,
                     project_id,
-                    parts[(id(r.simulation), id(r.solver))],
+                    parts[_part_key(r)],
+                    study_id=study_id,
                     force_rerun=force_rerun,
+                    outputs_only=outputs_only,
                 ),
                 runs,
             )
@@ -170,38 +181,78 @@ def submit_batch(
         key = json.dumps(_shared_config(item.payload), sort_keys=True, default=str)
         groups.setdefault(key, []).append(index)
 
-    def send(indices: list[int]) -> list[str]:
+    # Groups sent at once would each create a new protocol at once, and all but one
+    # lose the race for its name: save each protocol before sending any group.
+    templates: dict[str, str] = {}
+    requests = []
+    for indices in groups.values():
         conditions = [
             {key: prepared[i].payload.get(key, {}) for key in _PER_RUN_KEYS}
             for i in indices
         ]
-        return _submit_within_limit(
-            client,
-            _shared_config(prepared[indices[0]].payload),
-            conditions,
-            timeout=timeout,
-            poll_interval=poll_interval,
+        config = _shared_config(prepared[indices[0]].payload)
+        parse = (
+            config.pop("protocol_experiment"),
+            _parse_parameters({}, [c["experiment_parameters"] for c in conditions]),
+            project_id,
+        )
+        key = json.dumps(parse, sort_keys=True, default=str)
+        if key not in templates:
+            templates[key] = client.simulation._parse_to_template(*parse)
+        requests.append(
+            (indices, {**config, "protocol_id": templates[key]}, conditions)
         )
 
+    with ThreadPoolExecutor(max_workers=min(8, len(requests))) as pool:
+        futures = [
+            pool.submit(
+                _submit_within_limit,
+                client,
+                config,
+                conditions,
+                timeout=timeout,
+                poll_interval=poll_interval,
+            )
+            for _, config, conditions in requests
+        ]
     simulation_ids: list[str | None] = [None] * len(runs)
-    with ThreadPoolExecutor(max_workers=min(8, len(groups))) as pool:
-        for indices, ids in zip(
-            groups.values(), pool.map(send, groups.values()), strict=True
-        ):
-            for index, simulation_id in zip(indices, ids, strict=True):
-                simulation_ids[index] = simulation_id
+    failure: Exception | None = None
+    for (indices, _, _), future in zip(requests, futures, strict=True):
+        try:
+            ids = future.result()
+        except Exception as error:
+            failure = failure or error
+            ids = getattr(error, "simulation_ids", [])
+        # A failed group's ids are the runs it sent before failing, in order.
+        for index, simulation_id in zip(indices, ids, strict=False):
+            simulation_ids[index] = simulation_id
     solutions = [
-        RemoteSolution(
+        None
+        if simulation_id is None
+        else RemoteSolution(
             client,
-            cast(str, simulation_id),
+            simulation_id,
             timeout=timeout,
             poll_interval=poll_interval,
+            project_id=project_id,
             **item.solution,
         )
         for simulation_id, item in zip(simulation_ids, prepared, strict=True)
     ]
-    link(solutions)
-    return solutions
+    submitted = [s for s in solutions if s is not None]
+    link(submitted)
+    if failure is not None:
+        # Runs other groups sent still run and are billed: hand them back.
+        failure.solutions = solutions  # type: ignore[attr-defined]
+        failure.simulation_ids = [s.simulation_id for s in submitted]  # type: ignore[attr-defined]
+        if submitted:
+            failure.add_note(
+                f"{len(submitted)} of the {len(runs)} runs were submitted before this "
+                f"error and are in the project, in the error's `solutions`: "
+                f"{', '.join(failure.simulation_ids)}"
+            )
+        raise failure
+    return submitted
 
 
 def _shared_config(payload: dict[str, Any]) -> dict[str, Any]:
@@ -209,20 +260,21 @@ def _shared_config(payload: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in payload.items() if k not in _PER_RUN_KEYS}
 
 
-def _model_part(
-    client: Any,
-    simulation: pybamm.Simulation,
-    solver: pybamm.BaseSolver | None,
-    project_id: str,
-) -> _ModelPart:
-    """Resolve a simulation's model, parameter set and numerics, refusing what cannot
-    run."""
+def _part_key(run: Run) -> tuple[int, int, int]:
+    """What decides a run's ``_ModelPart``: runs with equal keys share one."""
+    return id(run.simulation), id(run.solver), id(_run_values(run))
+
+
+def _model_part(client: Any, run: Run, project_id: str) -> _ModelPart:
+    """Resolve a run's model, parameter set and numerics, refusing what cannot run."""
+    simulation = run.simulation
     model = simulation._unprocessed_model
-    translate.validate_model_events(model)
-    settings = translate.simulation_settings(simulation, solver)
+    if translate.model_config(model) is None:
+        model = translate.carrying_discretisation(model, simulation)
+    settings = translate.simulation_settings(simulation, run.solver, model)
     _check_pybamm_version(client)
     # Stored with its input parameters; the inputs travel as design parameters.
-    parameters = translate.parameters_json(simulation._unprocessed_parameter_values)
+    parameters = translate.parameters_json(_run_values(run))
     model_id = _model_id(client, model, project_id)
     return _ModelPart(
         {
@@ -234,6 +286,50 @@ def _model_part(
         },
         settings,
     )
+
+
+def _check_simulation(simulation: pybamm.Simulation) -> None:
+    """Refuse what a simulation would do differently on Ionworks, before any upload.
+
+    Warns when the model has stop events the server does not apply.
+
+    Raises
+    ------
+    NotImplementedError
+        If the model's family does not run on Ionworks (see
+        ``_pybamm_translate.check_model_family``), its events were changed (see
+        ``_pybamm_translate.validate_model_events``), its mesh cannot be sent (see
+        ``_pybamm_translate.check_serialisable_submeshes``), or an experiment step
+        cannot run as described (see ``_pybamm_ucp.check_steps``).
+    """
+    experiment = getattr(simulation, "experiment", None)
+    model = simulation._unprocessed_model
+    translate.check_model_family(model, experiment)
+    if experiment is not None:
+        ucp.check_steps(experiment)
+    translate.validate_model_events(model)
+    translate.check_serialisable_submeshes(simulation)
+    if dropped := translate.dropped_events(model):
+        warnings.warn(
+            "Ionworks does not stop this run at the model's own limits: "
+            f"{', '.join(dropped)}. A local pybamm solve stops when it reaches one; "
+            "on Ionworks the run carries on or fails in the solver. If a run may "
+            "reach one, check it with ionworks.pybamm.configure(local=True).",
+            UserWarning,
+            skip_file_prefixes=(_PACKAGE_DIR,),
+        )
+
+
+def _run_values(run: Run) -> pybamm.ParameterValues:
+    """The parameter values a run starts from, as ``pybamm.Simulation.solve`` picks.
+
+    Without ``initial_soc``, pybamm starts where ``set_initial_state``, or an earlier
+    local solve, left the simulation, hysteresis states included.
+    """
+    simulation = run.simulation
+    if run.initial_soc is None:
+        return simulation._parameter_values
+    return simulation._unprocessed_parameter_values
 
 
 def _check_initial_soc(initial_soc: object) -> None:
@@ -273,12 +369,13 @@ def _prepare(
     project_id: str | None,
     part: _ModelPart | None = None,
     *,
+    study_id: str | None,
     force_rerun: bool,
+    outputs_only: bool,
 ) -> _Prepared:
     """Translate one run into a ``protocol`` config, refusing what cannot run."""
     simulation, t_eval, inputs = run.simulation, run.t_eval, run.inputs
     initial_soc = run.initial_soc
-    _check_initial_soc(initial_soc)
     voltage = isinstance(initial_soc, str)
     # pybamm reads direction only when setting the initial SOC.
     hysteresis = (
@@ -289,10 +386,8 @@ def _prepare(
         )
     )
     project_id = cast(str, resolve_project_id(client, project_id))
-    part = part or _model_part(client, simulation, run.solver, project_id)
-    parameter_values = translate.apply_inputs(
-        simulation._unprocessed_parameter_values, inputs
-    )
+    part = part or _model_part(client, run, project_id)
+    parameter_values = translate.apply_inputs(_run_values(run), inputs)
     experiment = getattr(simulation, "experiment", None)
     if experiment is None and run.save_at_cycles is not None:
         raise ValueError(
@@ -309,20 +404,27 @@ def _prepare(
             check_already_exists=False,
         )
         if voltage:  # The server takes an SOC: send the one the voltage sets.
-            start = start.set_initial_state(
-                initial_soc, run.direction, model.param, False, model.options
-            )
+            start = translate.at_voltage(model, start, initial_soc, run.direction)
         initial_soc = translate.parameter_set_soc(
             model, start, voltage=run.initial_soc if voltage else None
         )
+    cutoffs = translate.step_cutoffs(model, parameter_values)
     protocol = translate.protocol_text(
-        experiment, t_eval, parameter_values, model, t_interp=run.t_interp
+        experiment,
+        t_eval,
+        parameter_values,
+        model,
+        cutoffs,
+        t_interp=run.t_interp,
+        initial_soc=initial_soc,
     )
     payload: dict[str, Any] = {
         "parameterized_model": part.parameterized_model,
         "protocol_experiment": {
             "protocol": protocol,
-            "name": translate.protocol_name(experiment, t_eval, parameter_values),
+            "name": translate.protocol_name(
+                experiment, t_eval, parameter_values, cutoffs
+            ),
         },
         "experiment_parameters": {
             "Temperature [°C]": temperature,
@@ -330,26 +432,107 @@ def _prepare(
         },
         "project_id": project_id,
         "force_rerun": force_rerun,
+        "outputs_only": outputs_only,
     }
+    if experiment is not None:
+        # As pybamm's experiment solve, a solver failure after the first step
+        # returns what solved before it.
+        payload["keep_partial_on_solver_error"] = True
     # pybamm applies direction only when it sets the start state from initial_soc.
     if hysteresis is not None:
         payload["experiment_parameters"]["Initial hysteresis state"] = hysteresis
+    if study_id is not None:
+        payload["study_id"] = study_id
     if inputs:
         payload["design_parameters"] = {
             name: float(value) for name, value in inputs.items()
         }
     if part.settings:
         payload["simulation_settings"] = part.settings
-    if simulation._output_variables:
-        payload["extra_variables"] = list(simulation._output_variables)
-    solution: dict[str, Any] = {"experiment": experiment is not None}
+    esoh_solver = (
+        None if experiment is None else _esoh_solver(simulation, run.calc_esoh)
+    )
+    summarised = outputs_only and experiment is not None
+    kept = _kept_variables(
+        simulation, run.solver, esoh_solver, outputs_only, summarised
+    )
+    # Without it stored, the protocol's ambient switches read as steps of pybamm's.
+    if translate.switches_ambient(parameter_values, experiment, model):
+        kept = list(dict.fromkeys([*kept, ucp.AMBIENT_COLUMN]))
+    if kept:
+        payload["extra_variables"] = kept
+    solution: dict[str, Any] = {
+        "experiment": experiment is not None,
+        "model": simulation._unprocessed_model,
+    }
     if experiment is not None:
-        solution["model"] = simulation._unprocessed_model
-        solution["esoh_solver"] = _esoh_solver(simulation, run.calc_esoh)
+        solution["esoh_solver"] = esoh_solver
         solution["inputs"] = dict(inputs or {})
         solution["save_at_cycles"] = run.save_at_cycles
         solution["planned_cycles"] = len(experiment.cycle_lengths)
     return _Prepared(payload, solution)
+
+
+def _kept_variables(
+    simulation: pybamm.Simulation,
+    solver: pybamm.BaseSolver | None,
+    esoh_solver: Any,
+    outputs_only: bool,
+    summarised: bool,
+) -> list[str]:
+    """The variables a run stores beyond the server's defaults.
+
+    The solver's ``output_variables``, as in pybamm, and the ones ``sim.plot()``
+    draws. An outputs-only run also keeps the model's default plot variables and each
+    electrode's stoichiometry, so the commonly read ones need no second solve. With
+    ``summarised`` (an experiment kept outputs-only), also what ``summary_variables``
+    reads, so the summary needs no second solve either.
+    """
+    solver = solver or simulation.solver
+    model = simulation._unprocessed_model
+    names = [
+        *(getattr(solver, "output_variables", None) or []),
+        *(simulation._output_variables or []),
+    ]
+    if outputs_only:
+        names += _standard_variables(model)
+    if summarised:
+        names += model.summary_variables
+        if esoh_solver is not None:
+            names += [name for name in ESOH_INPUTS if name in model.variables]
+    return list(dict.fromkeys(names))
+
+
+def _standard_variables(model: pybamm.BaseModel) -> list[str]:
+    """The model's default plot variables and electrode stoichiometries it defines.
+
+    A variable over both the electrode (x) and its particles (r) is left out: it is a
+    full 2D field at every time, by far the largest thing a run could store. Its
+    surface, x-averaged and r-averaged forms are one dimension and stay eligible.
+    """
+    plotted = model.default_quick_plot_variables or []
+    candidates = [
+        *(
+            name
+            for entry in plotted
+            for name in ([entry] if isinstance(entry, str) else entry)
+        ),
+        "Negative electrode stoichiometry",
+        "Positive electrode stoichiometry",
+    ]
+    return [
+        name
+        for name in candidates
+        if name in model.variables and not _over_x_and_r(model.variables[name])
+    ]
+
+
+def _over_x_and_r(symbol: pybamm.Symbol) -> bool:
+    """Whether ``symbol`` spans an electrode (x) and that electrode's particles (r)."""
+    domains = [d for level in symbol.domains.values() for d in level]
+    return any("particle" in d for d in domains) and any(
+        d.endswith("electrode") for d in domains
+    )
 
 
 def _esoh_solver(
@@ -377,7 +560,13 @@ def _model_id(client: Any, model: pybamm.BaseModel, project_id: str) -> str:
         return resolve_model_id(client, config, project_id)
     # The server takes default numerics from the class and options, not equations.
     cls = type(model)
-    fingerprint = (cls.__module__, cls.__qualname__, structure, repr(model.options))
+    fingerprint = (
+        cls.__module__,
+        cls.__qualname__,
+        structure,
+        repr(model.options),
+        translate.discretisation_key(model),
+    )
     key = (project_id, hashlib.sha256(repr(fingerprint).encode()).hexdigest())
     with _custom_model_locks_guard:
         lock = _custom_model_locks.setdefault(key, threading.Lock())
@@ -482,10 +671,6 @@ def _submit_within_limit(
     except Exception as error:
         if ids:
             error.simulation_ids = ids  # type: ignore[attr-defined]
-            error.add_note(
-                f"{len(ids)} of the {len(conditions)} runs were submitted before "
-                f"this error and are in the project: {', '.join(ids)}"
-            )
         raise
 
 

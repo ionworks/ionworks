@@ -257,7 +257,7 @@ class UrlsClient:
         simulation row carries a ``parameterized_model_id`` (one per
         simulation), so this method builds the parameterized-model-nested
         route. When ``parameterized_model_id`` is not supplied, the simulation
-        is fetched and the ``url`` it carries is returned.
+        is fetched for it, and for its project when ``project_id`` is not given.
 
         Parameters
         ----------
@@ -267,8 +267,9 @@ class UrlsClient:
             The parameterized model the simulation belongs to. When omitted,
             it is derived by fetching the simulation (one network call).
         project_id : str | None, optional
-            The project ID the simulation belongs to. Defaults to the client's
-            project_id.
+            The project ID the simulation belongs to. Defaults to the fetched
+            simulation's project when ``parameterized_model_id`` is omitted, else
+            the client's project_id.
 
         Returns
         -------
@@ -287,6 +288,7 @@ class UrlsClient:
         if parameterized_model_id is None:
             simulation = self._client.simulation.get(simulation_id, summary=True)
             parameterized_model_id = simulation.get("parameterized_model_id")
+            project_id = project_id or simulation.get("project_id")
             if not parameterized_model_id:
                 raise ValueError(
                     f"Simulation {simulation_id} has no parameterized_model_id; "

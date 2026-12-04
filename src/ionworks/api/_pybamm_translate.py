@@ -7,8 +7,10 @@ no Python objects or code are sent to the server.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import copy
 import functools
 import inspect
+import json
 import math
 from numbers import Number
 from typing import TYPE_CHECKING, Any
@@ -21,11 +23,85 @@ if TYPE_CHECKING:
 
 _POC_LIMIT = ucp._POC_LIMIT
 
+#: The pybamm model families Ionworks runs; the server rebuilds their built-in models.
+_FAMILIES = ("lithium_ion", "equivalent_circuit")
+_FAMILY_PREFIX = "pybamm.models.full_battery_models."
+
+
+def check_model_family(
+    model: pybamm.BaseModel, experiment: pybamm.Experiment | None = None
+) -> None:
+    """Refuse a model from a pybamm chemistry family Ionworks does not run yet.
+
+    A subclass is refused when any class it builds on belongs to such a family, as
+    ``pybamm.sodium_ion.BasicDFN`` does although it extends the lithium-ion base.
+
+    An equivalent-circuit model runs only unedited, rebuilt on the server from its
+    options; pybamm cannot yet reload one sent whole. It runs only without an
+    experiment: the protocol engine does not stop a step at the model's 0% or 100%
+    SoC, so a step that reaches one would run on outside the model's range.
+
+    Parameters
+    ----------
+    model : pybamm.BaseModel
+        The model passed to the simulation.
+    experiment : pybamm.Experiment, optional
+        The simulation's experiment, if any.
+
+    Raises
+    ------
+    NotImplementedError
+        If the model is, for example, a ``pybamm.lead_acid`` or
+        ``pybamm.sodium_ion`` model, or an equivalent-circuit model subclassed,
+        edited after construction or run with an experiment.
+    """
+    import pybamm
+
+    if isinstance(model, pybamm.equivalent_circuit.Thevenin) and experiment is not None:
+        raise NotImplementedError(
+            f"{_POC_LIMIT} equivalent-circuit models only in a solve without an "
+            "experiment: a step would not stop at the model's 0% or 100% SoC, and "
+            "would run on past it with wrong results. Solve with t_eval and a "
+            "'Current function [A]', or run it locally with "
+            "ionworks.pybamm.configure(local=True)."
+        )
+    if isinstance(model, pybamm.equivalent_circuit.Thevenin) and (
+        model_config(model) is None
+    ):
+        raise NotImplementedError(
+            f"{_POC_LIMIT} equivalent-circuit models only as a built-in "
+            "pybamm.equivalent_circuit.Thevenin, with any options; this one is a "
+            "subclass or was edited after construction (variables, equations, "
+            "conditions or events). Run it locally with "
+            "ionworks.pybamm.configure(local=True)."
+        )
+    for cls in type(model).__mro__:
+        if not cls.__module__.startswith(_FAMILY_PREFIX):
+            continue
+        family = cls.__module__.removeprefix(_FAMILY_PREFIX).split(".")[0]
+        if family not in ("base_battery_model", *_FAMILIES):
+            raise NotImplementedError(
+                f"{type(model).__name__} is a pybamm.{family} model, and only "
+                "lithium-ion and equivalent-circuit models run on Ionworks for now. "
+                "Run this one locally with ionworks.pybamm.configure(local=True)."
+            )
+
+
+def _builtin_family(model: pybamm.BaseModel) -> str | None:
+    """The family a model's class is built into pybamm as, or None."""
+    import pybamm
+
+    cls = type(model)
+    for family in _FAMILIES:
+        if getattr(getattr(pybamm, family), cls.__name__, None) is cls:
+            return family
+    return None
+
 
 def model_config(
     model: pybamm.BaseModel, structure: tuple | None = None
 ) -> dict[str, Any] | None:
-    """Describe a built-in lithium-ion model by its class name and options.
+    """Describe a built-in model by its class name, family and options.
 
     Only options that differ from the class defaults are included, so the same
     model always produces the same config. The server rebuilds the model from this
@@ -42,44 +118,73 @@ def model_config(
     Returns
     -------
     dict[str, Any] or None
-        ``{"type": <class name>, "module": "lithium_ion", "options": {...}}``, or
-        None when the model is not a built-in ``pybamm.lithium_ion`` model or was
-        edited after construction (variables, equations, conditions or events).
+        ``{"type": <class name>, "module": <family>, "options": {...}}``, or None
+        when the model is not a built-in ``pybamm.lithium_ion`` or
+        ``pybamm.equivalent_circuit`` model or was edited after construction
+        (variables, equations, conditions or events).
     """
-    import pybamm
-
     cls = type(model)
-    if getattr(pybamm.lithium_ion, cls.__name__, None) is not cls:
+    family = _builtin_family(model)
+    if family is None:
+        return None
+    defaults = _default_options(cls)
+    if defaults is None or not _takes_options(cls):
         return None
     if structure is None:
         structure = model_structure(model)
     if structure != _fresh_structure(model):
         return None
-    defaults = _default_options(cls)
     options = {
         key: _jsonable(value)
         for key, value in model.options.items()
         if value != defaults.get(key)
     }
-    return {"type": cls.__name__, "module": "lithium_ion", "options": options}
+    return {"type": cls.__name__, "module": family, "options": options}
 
 
 @functools.cache
-def _default_options(cls: type[pybamm.BaseModel]) -> dict[str, Any]:
-    return dict(cls().options)
+def _default_options(cls: type[pybamm.BaseModel]) -> dict[str, Any] | None:
+    """The options a class builds with when given none, or None if it cannot.
+
+    Some built-in classes need an option to build at all:
+    ``pybamm.lithium_ion.Basic3DThermalSPM`` raises without a ``"cell geometry"``.
+    Such a model has no config to diff against the defaults, so it is sent whole.
+    """
+    try:
+        return dict(cls().options)
+    except Exception:
+        return None
+
+
+@functools.cache
+def _takes_options(cls: type[pybamm.BaseModel]) -> bool:
+    """Whether a class is built with ``options=``, as the server rebuilds a config.
+
+    ``BasicDFN``, ``BasicSPM`` and a few other classes take none, so are sent whole.
+    """
+    return "options" in inspect.signature(cls).parameters
 
 
 #: Structure of an unedited built-in model, by class and options. Building a model
 #: and walking its expression trees is slow, and a sweep asks for the same one per run.
-_fresh_structures: dict[tuple, tuple] = {}
+_fresh_structures: dict[tuple, tuple | None] = {}
 
 
-def _fresh_structure(model: pybamm.BaseModel) -> tuple:
-    """Structure of a newly built model of ``model``'s class and options."""
+def _fresh_structure(model: pybamm.BaseModel) -> tuple | None:
+    """Structure of a newly built model of ``model``'s class and options.
+
+    None when the class cannot be rebuilt from those options alone, so nothing
+    built from them can match the model.
+    """
     cls = type(model)
     key = (cls, tuple(sorted((k, repr(v)) for k, v in model.options.items())))
     if key not in _fresh_structures:
-        _fresh_structures[key] = model_structure(cls(options=dict(model.options)))
+        try:
+            fresh = cls(options=dict(model.options)) if _takes_options(cls) else cls()
+        except Exception:
+            _fresh_structures[key] = None
+        else:
+            _fresh_structures[key] = model_structure(fresh)
     return _fresh_structures[key]
 
 
@@ -101,29 +206,244 @@ def model_structure(model: pybamm.BaseModel) -> tuple:
     )
 
 
+#: The cut-off parameter a custom model's voltage-limit event compares against, and
+#: the direction of step it stops.
+_CUTOFFS = {
+    "discharge": "Lower voltage cut-off [V]",
+    "charge": "Upper voltage cut-off [V]",
+}
+
+
 def validate_model_events(model: pybamm.BaseModel) -> None:
     """Refuse events the protocol runner would silently discard.
 
-    Built-in model events are handled by the protocol engine. Changed events and
-    events on custom model classes cannot be preserved by that engine yet.
+    Built-in model events are handled by the protocol engine. A custom model class may
+    have voltage cut-off events, which are written into the protocol's steps (see
+    :func:`step_cutoffs`); any other custom event cannot be preserved by that engine. A
+    model with no events (``model.events = []``) gets no stop conditions.
     """
-    import pybamm
-
-    cls = type(model)
     events = sorted(
         (event.name, event.expression.id, event.event_type.value)
         for event in model.events
     )
-    if getattr(pybamm.lithium_ion, cls.__name__, None) is cls:
-        supported = events == _fresh_structure(model)[-1]
+    if _events_as_built(model):
+        supported = not events or events == _fresh_structure(model)[-1]
     else:
-        supported = not events
+        supported = len(_cutoff_directions(model)) == len(model.events)
     if not supported:
         raise NotImplementedError(
-            f"{_POC_LIMIT} unchanged built-in model events, or custom models "
-            "without events. The protocol runner cannot preserve custom model "
-            "events; express stop conditions in a pybamm.Experiment instead."
+            f"{_POC_LIMIT} unchanged built-in model events, no events at all "
+            "(model.events = []), or custom models whose only events are voltage "
+            "cut-offs ('Voltage [V]' minus 'Lower voltage cut-off [V]', or 'Upper "
+            "voltage cut-off [V]' minus 'Voltage [V]'). The protocol runner cannot "
+            "preserve other model events; express stop conditions in a "
+            "pybamm.Experiment instead."
         )
+
+
+def _events_as_built(model: pybamm.BaseModel) -> bool:
+    """Whether a model's events are judged against its class's own, as built.
+
+    A built-in class that cannot be rebuilt from the model's options has nothing to
+    compare against, so its events are read as a custom model's are.
+    """
+    return _builtin_family(model) is not None and _fresh_structure(model) is not None
+
+
+def _cutoff_shapes(model: pybamm.BaseModel) -> dict[int, str]:
+    """A voltage cut-off event's expression id, and the step direction it stops."""
+    import pybamm
+
+    voltage = model.variables.get("Voltage [V]")
+    if voltage is None:
+        return {}
+    low = pybamm.Parameter(_CUTOFFS["discharge"])
+    high = pybamm.Parameter(_CUTOFFS["charge"])
+    return {(voltage - low).id: "discharge", (high - voltage).id: "charge"}
+
+
+def _cutoff_directions(model: pybamm.BaseModel) -> list[str]:
+    """The step direction each of a custom model's voltage cut-off events stops."""
+    import pybamm
+
+    shapes = _cutoff_shapes(model)
+    return [
+        shapes[event.expression.id]
+        for event in model.events
+        if event.event_type == pybamm.EventType.TERMINATION
+        and event.expression.id in shapes
+    ]
+
+
+def step_cutoffs(
+    model: pybamm.BaseModel, parameter_values: pybamm.ParameterValues
+) -> dict[str, float] | None:
+    """Voltage limits a custom model's own events would stop its steps at.
+
+    The protocol runner replaces model events with its own, so these are written into
+    each step instead, as a local solve would stop there.
+
+    Parameters
+    ----------
+    model : pybamm.BaseModel
+        The model passed to the simulation.
+    parameter_values : pybamm.ParameterValues
+        The run's parameter values, holding the cut-offs.
+
+    Returns
+    -------
+    dict[str, float] or None
+        The cut-off for ``"discharge"`` and/or ``"charge"`` steps, empty for a model
+        with no cut-off events (including ``model.events = []``); None for a built-in
+        model with its own events, which stops at the parameter set's cut-offs as those
+        events do.
+    """
+    if model.events and _events_as_built(model):
+        return None
+    return {
+        direction: float(_required(parameter_values, _CUTOFFS[direction]))
+        for direction in dict.fromkeys(_cutoff_directions(model))
+    }
+
+
+def carrying_discretisation(
+    model: pybamm.BaseModel, simulation: pybamm.Simulation
+) -> pybamm.BaseModel:
+    """A copy of a model sent whole, with the simulation's discretisation as defaults.
+
+    A model the server rebuilds from a config gets its geometry from the class, so
+    anything else is refused. A model sent whole carries its own discretisation
+    (pybamm's ``Serialise`` writes ``default_geometry`` and the mesh defaults into the
+    document), so the simulation's geometry, submeshes, spatial methods and mesh
+    points travel with it. A subclass whose ``default_*`` is a property keeps it, and
+    any difference is sent or refused as for any other model.
+
+    Parameters
+    ----------
+    model : pybamm.BaseModel
+        The model passed to the simulation; left unchanged.
+    simulation : pybamm.Simulation
+        The simulation whose discretisation the copy carries.
+
+    Returns
+    -------
+    pybamm.BaseModel
+        A shallow copy whose ``default_*`` are the simulation's.
+    """
+    carried = copy.copy(model)
+    carried._default_geometry = simulation._geometry
+    carried._default_submesh_types = dict(simulation._submesh_types)
+    carried._default_spatial_methods = dict(simulation._spatial_methods)
+    carried._default_var_pts = dict(simulation._var_pts)
+    return carried
+
+
+#: The only attributes of a mesh generator that pybamm's ``Serialise`` writes.
+_SERIALISED_GENERATOR_ATTRIBUTES = frozenset({"submesh_type", "submesh_params"})
+
+
+def check_serialisable_submeshes(simulation: pybamm.Simulation) -> None:
+    """Refuse mesh generators that would reach the server without their settings.
+
+    Only a model sent whole carries its mesh; a built-in one is rebuilt with its
+    class's own generators.
+
+    ``Serialise`` writes a generator as its submesh class and ``submesh_params``, so a
+    subclass keeping more (``ScikitFemGenerator3D``'s geometry type and element size)
+    would be rebuilt as a plain generator and fail, or mesh differently.
+
+    Parameters
+    ----------
+    simulation : pybamm.Simulation
+        The simulation to run, checked before anything of any run is uploaded.
+
+    Raises
+    ------
+    NotImplementedError
+        If its model is sent whole on a mesh generator whose settings ``Serialise``
+        drops, such as the ``ScikitFemGenerator3D`` of ``Basic3DThermalSPM``.
+    """
+    lost = {
+        domain: type(item).__name__
+        for domain, item in simulation._submesh_types.items()
+        if hasattr(item, "submesh_type") and not _serialised_whole(item)
+    }
+    if lost and model_config(simulation._unprocessed_model) is None:
+        named = ", ".join(f"{name} on '{domain}'" for domain, name in lost.items())
+        raise NotImplementedError(
+            f"{_POC_LIMIT} meshes that pybamm's Serialise can send whole; this "
+            f"simulation uses {named}, whose own settings it does not write, so the "
+            "server cannot rebuild that mesh. 3D finite-element meshes, such as "
+            "pybamm.lithium_ion.Basic3DThermalSPM's, are not supported yet. Run "
+            "this model locally with ionworks.pybamm.configure(local=True)."
+        )
+
+
+def _serialised_whole(generator: Any) -> bool:
+    """Whether ``Serialise`` writes everything a mesh generator holds.
+
+    Reads ``__slots__`` as well as ``__dict__``: ``vars()`` alone would miss a slot,
+    or raise for an object that has no ``__dict__``.
+    """
+    attributes = set(getattr(generator, "__dict__", {}))
+    for cls in type(generator).__mro__:
+        slots = getattr(cls, "__slots__", ())
+        slots = (slots,) if isinstance(slots, str) else slots
+        attributes.update(name for name in slots if hasattr(generator, name))
+    return attributes <= _SERIALISED_GENERATOR_ATTRIBUTES
+
+
+def discretisation_key(model: pybamm.BaseModel) -> str:
+    """Fingerprint a model's default discretisation, as its document will carry it."""
+    import pybamm
+
+    serialise = pybamm.Serialise
+    return json.dumps(
+        {
+            "geometry": _geometry_key(model.default_geometry),
+            "var_pts": _var_pts(model.default_var_pts),
+            "submesh_types": serialise.serialise_submesh_types(
+                dict(model.default_submesh_types)
+            )["submesh_types"],
+            "spatial_methods": serialise.serialise_spatial_methods(
+                dict(model.default_spatial_methods)
+            )["spatial_methods"],
+        },
+        sort_keys=True,
+        default=str,
+    )
+
+
+def dropped_events(model: pybamm.BaseModel) -> list[str]:
+    """Name the model's stop events a run on Ionworks does not stop at.
+
+    The protocol runner ends each step on the step's own ends, so a model's other
+    termination events (electrode porosity, interface utilisation, crack length, an
+    ECM's surface SoC limits, ...) do not end the run.
+
+    Parameters
+    ----------
+    model : pybamm.BaseModel
+        The model to be solved.
+
+    Returns
+    -------
+    list[str]
+        The names of the termination events, other than the voltage cut-offs.
+    """
+    import pybamm
+
+    cutoffs = _cutoff_shapes(model)
+    # An equivalent-circuit model runs only plain solves, which end at its 0% and
+    # 100% SoC (see ``_soc_stop``).
+    soc = isinstance(model, pybamm.equivalent_circuit.Thevenin)
+    return [
+        event.name
+        for event in model.events
+        if event.event_type == pybamm.EventType.TERMINATION
+        and event.expression.id not in cutoffs
+        and not (soc and event.name in ("Minimum SoC", "Maximum SoC"))
+    ]
 
 
 def _jsonable(value: Any) -> Any:
@@ -199,6 +519,37 @@ def temperatures(
     return initial, ambient
 
 
+def switches_ambient(
+    parameter_values: pybamm.ParameterValues,
+    experiment: pybamm.Experiment | None = None,
+    model: pybamm.BaseModel | None = None,
+) -> bool:
+    """Whether the run's protocol moves the ambient temperature in a step of its own.
+
+    It does when the cell starts away from the ambient, and around each step with a
+    temperature of its own; those steps are not pybamm's.
+
+    Parameters
+    ----------
+    parameter_values : pybamm.ParameterValues
+        Parameter values, read for the temperatures.
+    experiment : pybamm.Experiment, optional
+        The simulation's experiment, if any.
+    model : pybamm.BaseModel, optional
+        The model, read for whether it uses the initial temperature at all.
+
+    Returns
+    -------
+    bool
+        True when ``protocol_text`` writes an ambient temperature step.
+    """
+    initial, ambient = temperatures(parameter_values, experiment, model)
+    steps = experiment.steps if experiment is not None else []
+    return initial != ambient or any(
+        ucp.step_temperature(step, ambient) != ambient for step in steps
+    )
+
+
 def _reads_initial_temperature(model: pybamm.BaseModel) -> bool:
     """Whether a model's run depends on ``Initial temperature [K]``.
 
@@ -221,8 +572,10 @@ def protocol_text(
     t_eval: Sequence[float] | None,
     parameter_values: pybamm.ParameterValues,
     model: pybamm.BaseModel | None = None,
+    cutoffs: Mapping[str, float] | None = None,
     *,
     t_interp: Sequence[float] | None = None,
+    initial_soc: float | None = None,
 ) -> str:
     """Express what the simulation runs as PyBaMM experiment text.
 
@@ -245,8 +598,16 @@ def protocol_text(
         temperatures and the cells in series.
     model : pybamm.BaseModel, optional
         The model, read for whether it uses the initial temperature.
+    cutoffs : Mapping[str, float], optional
+        A custom model's voltage cut-offs (:func:`step_cutoffs`): written into every
+        ``"discharge"`` / ``"charge"`` step with no voltage end of its own, and the
+        only ones a plain solve stops at. None, for a built-in model, ends a plain
+        solve at the parameter set's cut-offs and leaves experiment steps as written.
     t_interp : sequence of float, optional
         Times a plain solve records at, sent as its step's ``resolution.t_interp``.
+    initial_soc : float, optional
+        The SOC the run starts from, read for an equivalent-circuit model's plain
+        solve; defaults to the parameter set's.
 
     Returns
     -------
@@ -283,7 +644,11 @@ def protocol_text(
         if ucp.needs_protocol(experiment, ambient) or initial != ambient or cells != 1:
             return ucp.protocol_json(
                 ucp.experiment_protocol(
-                    experiment, ambient=ambient, initial=initial, cells_in_series=cells
+                    experiment,
+                    ambient=ambient,
+                    initial=initial,
+                    cells_in_series=cells,
+                    cutoffs=cutoffs,
                 )
             )
         lines = []
@@ -294,7 +659,7 @@ def protocol_text(
                     f"{_POC_LIMIT} experiment steps written as text without "
                     f"quotes; got {step!r}."
                 )
-            lines.append(f'"{description}"')
+            lines.append(f'"{_with_cutoff(step, description, cutoffs)}"')
         # Consecutive identical cycles go as ``[cycle] * N``, which the server keeps
         # as one repeated block rather than N copies of the same steps.
         runs = [
@@ -319,8 +684,23 @@ def protocol_text(
     # An empty t_interp leaves pybamm's adaptive points, as no t_interp does.
     times = ucp.check_t_interp(t_interp, duration) if t_interp is not None else None
     times = times or None
+    mode = (getattr(model, "options", None) or {}).get("operating mode", "current")
+    if mode != "current":
+        # The step drives the current, which the model would not read.
+        raise NotImplementedError(
+            f"{_POC_LIMIT} a solve without an experiment only under the 'current' "
+            f"operating mode; got {mode!r}. Run it locally with "
+            "ionworks.pybamm.configure(local=True)."
+        )
     initial, ambient = temperatures(parameter_values, None, model)
     current = _required(parameter_values, "Current function [A]")
+    if isinstance(model, _thevenin()):
+        if initial_soc is None:
+            initial_soc = parameter_set_soc(model, parameter_values)
+        duration = _soc_stop(current, duration, parameter_values, initial_soc)
+        if times is not None:
+            times = [time for time in times if time <= duration]
+    limits = _plain_cutoffs(parameter_values, cutoffs)
     if times is not None and not isinstance(current, Number):
         # The engine stops at every point of the profile, which a local plain
         # solve does not, so the recorded points would differ.
@@ -330,12 +710,12 @@ def protocol_text(
             "period instead."
         )
     if isinstance(current, Number) and initial == ambient and times is None:
-        return _plain_step_text(float(current), duration, parameter_values)
+        return _plain_step_text(float(current), duration, limits)
     protocol = ucp.plain_solve_protocol(
         current,
         duration,
-        _required(parameter_values, "Lower voltage cut-off [V]"),
-        _required(parameter_values, "Upper voltage cut-off [V]"),
+        limits["discharge"],
+        limits["charge"],
         ramp_to=None if initial == ambient else ambient,
     )
     if times is not None:
@@ -343,29 +723,146 @@ def protocol_text(
     return ucp.protocol_json(protocol)
 
 
+def _plain_cutoffs(
+    parameter_values: pybamm.ParameterValues,
+    cutoffs: Mapping[str, float] | None,
+) -> dict[str, float | None]:
+    """The voltage cut-off a plain solve stops at in each direction, if any.
+
+    The server's protocol engine does not apply the model's voltage-limit events, so
+    the cut-off a local solve would stop at is written into the step: the parameter
+    set's for a built-in model, the model's own cut-off events for a custom one.
+    """
+    if cutoffs is None:
+        return {
+            direction: _required(parameter_values, name)
+            for direction, name in _CUTOFFS.items()
+        }
+    return {direction: cutoffs.get(direction) for direction in _CUTOFFS}
+
+
 def _plain_step_text(
-    current: float, duration: float, parameter_values: pybamm.ParameterValues
+    current: float, duration: float, cutoffs: Mapping[str, float | None]
 ) -> str:
     """A plain solve under a constant current as one experiment step."""
-    # The server's protocol engine does not apply the model's voltage-limit events,
-    # so the cut-off a local solve would stop at is written into the step.
-    if current > 0:
-        cutoff = _required(parameter_values, "Lower voltage cut-off [V]")
-        return f"Discharge at {current} A for {duration} seconds or until {cutoff} V"
-    if current < 0:
-        cutoff = _required(parameter_values, "Upper voltage cut-off [V]")
-        return f"Charge at {-current} A for {duration} seconds or until {cutoff} V"
-    return f"Rest for {duration} seconds"
+    if current == 0:
+        return f"Rest for {duration} seconds"
+    direction = "discharge" if current > 0 else "charge"
+    text = f"{direction.capitalize()} at {abs(current)} A for {duration} seconds"
+    limit = cutoffs[direction]
+    return text if limit is None else f"{text} or until {limit} V"
+
+
+def _thevenin() -> type:
+    import pybamm
+
+    return pybamm.equivalent_circuit.Thevenin
+
+
+def _soc_stop(
+    current: Any,
+    duration: float,
+    parameter_values: pybamm.ParameterValues,
+    initial_soc: float,
+) -> float:
+    """When an equivalent-circuit model's 0% or 100% SoC event ends a plain solve.
+
+    The protocol engine drops model events, so the step lasts until then instead. Its
+    SoC counts the charge the current passes, and a plain solve fixes the current in
+    advance, so that time is known before the run.
+
+    Parameters
+    ----------
+    current : float or pybamm.Interpolant
+        ``Current function [A]``: a constant, or a linear interpolant over time.
+    duration : float
+        The last ``t_eval`` time, in seconds.
+    parameter_values : pybamm.ParameterValues
+        Parameter values holding ``Cell capacity [A.h]``.
+    initial_soc : float
+        The SoC the run starts from, as a fraction.
+
+    Returns
+    -------
+    float
+        The time the SoC first reaches 0 or 1, or ``duration`` if it does not.
+
+    Raises
+    ------
+    NotImplementedError
+        If the cell capacity is not a constant.
+    ValueError
+        If the run starts at an SoC limit and moves past it, which pybamm refuses.
+    """
+    import numpy as np
+
+    capacity = _required(parameter_values, "Cell capacity [A.h]")
+    if not isinstance(capacity, Number):
+        raise NotImplementedError(
+            f"{_POC_LIMIT} a constant 'Cell capacity [A.h]' for an equivalent-circuit "
+            f"model's plain solve; got {type(capacity).__name__}."
+        )
+    if isinstance(current, Number):
+        t, i = np.array([0.0, duration]), np.full(2, float(current))
+    else:
+        t = np.asarray(current.x[0], dtype=float)
+        i = np.asarray(current.y, dtype=float).ravel()
+        keep = t < duration
+        t, i = (
+            np.append(t[keep], duration),
+            np.append(i[keep], np.interp(duration, t, i)),
+        )
+    # The charge passed, in A.s, at which the SoC reaches 0 (discharging, current
+    # positive) or 1 (charging).
+    limits = (
+        (initial_soc * capacity * 3600, 1),
+        ((initial_soc - 1) * capacity * 3600, -1),
+    )
+    passed = 0.0
+    for t0, t1, i0, i1 in zip(t[:-1], t[1:], i[:-1], i[1:], strict=True):
+        slope = (i1 - i0) / (t1 - t0)
+        # Within a segment the charge passed is passed + i0 s + slope s^2 / 2.
+        hits = [
+            root.real
+            for limit, sign in limits
+            for root in np.roots([slope / 2, i0, passed - limit])
+            if abs(root.imag) < 1e-12
+            and 0 <= root.real <= t1 - t0
+            and sign * (i0 + slope * root.real) > 0
+        ]
+        if hits:
+            stop = float(t0 + min(hits))
+            if stop == 0:
+                raise ValueError(
+                    f"The run starts at {initial_soc:.0%} SoC and the current moves it "
+                    "past that limit at once, which pybamm refuses too."
+                )
+            return stop
+        passed += (i0 + i1) / 2 * (t1 - t0)
+    return duration
 
 
 #: Longest protocol name sent; longer ones end in an ellipsis.
 _MAX_NAME = 100
 
 
+def _with_cutoff(
+    step: Any, description: str, cutoffs: Mapping[str, float] | None
+) -> str:
+    """``description``, ending at its direction's cut-off unless it ends on voltage."""
+    cutoff = (cutoffs or {}).get(getattr(step, "direction", None) or "")
+    if cutoff is None or any(
+        type(end).__name__ == "VoltageTermination" for end in step.termination or []
+    ):
+        return description
+    return f"{description} or until {cutoff} V"
+
+
 def protocol_name(
     experiment: pybamm.Experiment | None,
     t_eval: Sequence[float] | None = None,
     parameter_values: pybamm.ParameterValues | None = None,
+    cutoffs: Mapping[str, float] | None = None,
 ) -> str:
     """Name a protocol after what it does, e.g. ``"Discharge at 1C …; Rest … × 100"``.
 
@@ -377,6 +874,8 @@ def protocol_name(
         Times passed to a plain ``solve``, whose last one is its step's duration.
     parameter_values : pybamm.ParameterValues, optional
         A plain solve's parameter values, read for its current.
+    cutoffs : mapping, optional
+        A custom model's cut-offs, from :func:`step_cutoffs`.
 
     Returns
     -------
@@ -388,7 +887,11 @@ def protocol_name(
     if experiment is None:
         current = _required(parameter_values, "Current function [A]")
         if isinstance(current, Number):
-            name = _plain_step_text(float(current), float(t_eval[-1]), parameter_values)
+            name = _plain_step_text(
+                float(current),
+                float(t_eval[-1]),
+                _plain_cutoffs(parameter_values, cutoffs),
+            )
         else:
             name = "Current profile (pybamm)"
     else:
@@ -483,21 +986,42 @@ def apply_inputs(
     return values
 
 
+def at_voltage(
+    model: pybamm.BaseModel,
+    parameter_values: pybamm.ParameterValues,
+    voltage: str,
+    direction: str | None,
+) -> pybamm.ParameterValues:
+    """Return a copy of the parameter values whose initial state is at ``voltage``.
+
+    An equivalent-circuit model's state is set by the model's family: parameter values
+    loaded from a dict or JSON lose the tag pybamm reads it from, and would set a
+    lithium-ion state.
+    """
+    import pybamm
+
+    if isinstance(model, pybamm.equivalent_circuit.Thevenin):
+        return pybamm.equivalent_circuit.set_initial_state(
+            voltage, parameter_values, inplace=False
+        )
+    return parameter_values.set_initial_state(
+        voltage, direction, model.param, False, model.options
+    )
+
+
 def parameter_set_soc(
     model: pybamm.BaseModel,
     parameter_values: pybamm.ParameterValues,
     *,
     voltage: str | None = None,
 ) -> float:
-    """Return the state of charge of the parameter set's initial concentrations.
+    """Return the SOC a local solve without ``initial_soc`` starts from.
 
-    A local solve without ``initial_soc`` starts from those concentrations. The
-    server starts from an SOC, which pybamm's ``set_initial_state`` turns into
-    concentrations. The SOC moves the lithium in the working electrode of a
-    half-cell, and in the negative electrode otherwise, linearly between its
-    amounts at 0% and 100%, so the parameter set's amount fixes the SOC. The
-    concentrations that SOC sets must then match the parameter set's in every
-    electrode phase, or no SOC reproduces the local start state.
+    The server starts from an SOC. In a lithium-ion model the lithium in the working
+    electrode of a half-cell, or the negative electrode otherwise, is linear in SOC,
+    so the parameter set's amount fixes it; the concentrations that SOC sets must then
+    match the parameter set's in every electrode phase. An equivalent-circuit model
+    starts from its ``Initial SoC``.
 
     Parameters
     ----------
@@ -517,15 +1041,24 @@ def parameter_set_soc(
     Raises
     ------
     NotImplementedError
-        If the model is not a lithium-ion model, the parameter set lacks what the
-        electrode SOH calculation needs, the initial state lies outside 0 to 100%
-        SOC, or no SOC reproduces it (e.g. the phases of a composite electrode are
-        not in equilibrium, or an MSMR model's initial temperature differs from
-        its reference temperature).
+        If the model is neither lithium-ion nor equivalent-circuit, an
+        equivalent-circuit ``Initial SoC`` is not a number from 0 to 1, the parameter
+        set lacks what the electrode SOH calculation needs, the initial state lies
+        outside 0 to 100% SOC, or no SOC reproduces it (e.g. the phases of a composite
+        electrode are not in equilibrium, or an MSMR model's initial temperature
+        differs from its reference temperature).
     """
     import pybamm
 
     advice = "Pass initial_soc to solve() to choose the start state."
+    if isinstance(model, pybamm.equivalent_circuit.Thevenin):
+        soc = parameter_values.get("Initial SoC")
+        if not isinstance(soc, Number) or not 0 <= soc <= 1:
+            raise NotImplementedError(
+                f"{_POC_LIMIT} an equivalent-circuit model's 'Initial SoC' only as a "
+                f"number between 0 and 1; got {soc!r}. {advice}"
+            )
+        return float(soc)
     if not isinstance(model, pybamm.lithium_ion.BaseModel):
         raise NotImplementedError(
             f"{_POC_LIMIT} starting from the parameter set's initial concentrations "
@@ -636,7 +1169,9 @@ SERVER_SOLVERS = ("IDAKLUSolver", "AlgebraicSolver", "NonlinearSolver")
 
 
 def simulation_settings(
-    simulation: pybamm.Simulation, solver: pybamm.BaseSolver | None = None
+    simulation: pybamm.Simulation,
+    solver: pybamm.BaseSolver | None = None,
+    model: pybamm.BaseModel | None = None,
 ) -> dict[str, Any]:
     """Serialize the numerics a simulation sets into a run's ``simulation_settings``.
 
@@ -650,6 +1185,9 @@ def simulation_settings(
     solver : pybamm.BaseSolver, optional
         Replaces the simulation's solver for this run, as in
         ``pybamm.Simulation.solve``.
+    model : pybamm.BaseModel, optional
+        The model whose defaults the settings differ from; the simulation's own by
+        default, or the copy :func:`carrying_discretisation` returns.
 
     Returns
     -------
@@ -666,10 +1204,12 @@ def simulation_settings(
     """
     import pybamm
 
-    model = simulation._model
+    model = model if model is not None else simulation._model
     if _geometry_key(simulation._geometry) != _geometry_key(model.default_geometry):
         raise NotImplementedError(
-            f"{_POC_LIMIT} the model's default geometry; the server builds that one."
+            f"{_POC_LIMIT} a built-in model's default geometry, which the server "
+            "builds from the model's class. A custom geometry runs with a model sent "
+            "whole: build it as a pybamm.BaseModel."
         )
 
     settings: dict[str, Any] = {}

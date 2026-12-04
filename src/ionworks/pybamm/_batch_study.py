@@ -6,6 +6,7 @@ from typing import Any
 import pybamm
 
 from ._config import is_local
+from ._plot import QuickPlot, dynamic_plot
 from ._simulation import Simulation, _check_remote_solve, _submit_batch
 
 
@@ -87,18 +88,25 @@ class BatchStudy(pybamm.BatchStudy):
             )
 
         self.sims = self._simulations(solver)
-        solutions = _submit_batch(
-            self.sims,
-            t_eval,
-            initial_soc,
-            inputs,
-            calc_esoh=calc_esoh,
-            save_at_cycles=save_at_cycles,
-            direction=direction,
-            t_interp=t_interp,
-        )
-        for sim, solution in zip(self.sims, solutions, strict=True):
-            sim._solution = solution
+        solutions: list[Any] = []
+        try:
+            solutions = _submit_batch(
+                self.sims,
+                t_eval,
+                initial_soc,
+                inputs,
+                calc_esoh=calc_esoh,
+                save_at_cycles=save_at_cycles,
+                direction=direction,
+                t_interp=t_interp,
+            )
+        except Exception as error:
+            # Runs submitted before the failure are billed: keep their solutions.
+            solutions = getattr(error, "solutions", [])
+            raise
+        finally:
+            for sim, solution in zip(self.sims, solutions, strict=False):
+                sim._solution = solution
         return None
 
     def _simulations(self, solver: Any) -> list[Simulation]:
@@ -143,53 +151,60 @@ class BatchStudy(pybamm.BatchStudy):
         return sims
 
     def plot(self, output_variables: list[str] | None = None, **kwargs: Any) -> Any:
-        """Plot every run's scalar variables, one panel per variable.
+        """Plot every run with ``pybamm.QuickPlot``, as ``pybamm.BatchStudy.plot``.
 
-        ``QuickPlot`` needs spatial data a remote solution does not carry, so in
-        place of ``pybamm.dynamic_plot`` this overlays each run on shared axes.
-        In local mode this is ``pybamm.BatchStudy.plot`` unchanged.
+        Remote runs are plotted as local ones are. With ``permutations`` each run is
+        labelled ``run 0``, ``run 1``, ..., otherwise by its model's key, unless
+        ``labels`` says otherwise.
 
         Parameters
         ----------
         output_variables : list of str, optional
-            Variables to plot. Defaults to voltage and current.
+            Variables to plot. Defaults to the model's default plot variables.
         **kwargs
-            ``show`` (default True) calls ``matplotlib.pyplot.show``; other
-            ``pybamm.dynamic_plot`` arguments are ignored.
+            ``show_plot`` and the other ``pybamm.QuickPlot`` arguments.
 
         Returns
         -------
-        matplotlib.figure.Figure
+        pybamm.QuickPlot
+            The plot.
         """
-        if is_local():
-            return super().plot(output_variables, **kwargs)
-        import matplotlib.pyplot as plt
-
-        names = output_variables or ["Voltage [V]", "Current [A]"]
-        figure, axes = plt.subplots(
-            len(names), 1, sharex=True, squeeze=False, figsize=(8, 3 * len(names))
+        if not hasattr(self, "sims"):
+            raise ValueError("The simulations have not been solved yet.")
+        kwargs.setdefault(
+            "labels",
+            [f"run {i}" for i in range(len(self.sims))]
+            if self.permutations
+            else list(self.models),
         )
-        labels = list(self.models)
-        if self.permutations:
-            labels = [f"run {i}" for i in range(len(self.sims))]
-        for label, sim in zip(labels, self.sims, strict=False):
-            solution = sim.solution
-            for ax, name in zip(axes[:, 0], names, strict=True):
-                ax.plot(solution.t, solution[name].entries, label=label)
-                ax.set_ylabel(name)
-        axes[-1, 0].set_xlabel("Time [s]")
-        axes[0, 0].legend()
-        figure.tight_layout()
-        if kwargs.get("show", True):
-            plt.show()
-        self.quick_plot = figure
-        return figure
+        self.quick_plot = dynamic_plot(
+            self.sims, output_variables=output_variables, **kwargs
+        )
+        return self.quick_plot
 
-    def create_gif(self, *args: Any, **kwargs: Any) -> None:
-        """Not supported for remote solutions, which carry no spatial data."""
-        if is_local():
-            return super().create_gif(*args, **kwargs)
-        raise NotImplementedError(
-            "BatchStudy.create_gif needs QuickPlot, which ionworks.pybamm does not "
-            "support yet; use BatchStudy.plot()."
+    def create_gif(
+        self,
+        number_of_images: int = 80,
+        duration: float = 0.1,
+        output_filename: str = "plot.gif",
+    ) -> None:
+        """Save the plot over time as a GIF, as ``pybamm.BatchStudy.create_gif``.
+
+        Parameters
+        ----------
+        number_of_images : int, optional
+            Frames in the GIF. Defaults to 80.
+        duration : float, optional
+            Seconds each frame shows. Defaults to 0.1.
+        output_filename : str, optional
+            File to write. Defaults to ``plot.gif``.
+        """
+        if not hasattr(self, "sims"):
+            raise ValueError("The simulations have not been solved yet.")
+        if self.quick_plot is None:
+            self.quick_plot = QuickPlot(self.sims)
+        self.quick_plot.create_gif(
+            number_of_images=number_of_images,
+            duration=duration,
+            output_filename=output_filename,
         )

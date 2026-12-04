@@ -7,7 +7,13 @@ the script a second time reuses the stored simulation instead of solving again.
 import ionworks.pybamm as pybamm
 
 model = pybamm.lithium_ion.SPM()
-sim = pybamm.Simulation(model, parameter_values=pybamm.ParameterValues("Chen2020"))
+# Variables beyond the defaults are kept on the solver, as in PyBaMM.
+solver = pybamm.IDAKLUSolver(
+    output_variables=["X-averaged negative particle surface concentration [mol.m-3]"]
+)
+sim = pybamm.Simulation(
+    model, parameter_values=pybamm.ParameterValues("Chen2020"), solver=solver
+)
 sol = sim.solve([0, 3600], initial_soc=1)
 
 print("simulation:", sol.simulation_id)

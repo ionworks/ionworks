@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ionworks"
-version = "0.6.0"
+version = "0.7.0"
 description = "The Ionworks Python package: API client, pipeline schemas, data processing and utilities."
 authors = [{ name = "Ionworks Technologies Inc", email = "info@ionworks.com" }]
 readme = { file = "README.md", content-type = "text/markdown" }
@@ -34,7 +34,7 @@ dependencies = [
     "pandas[parquet,feather]",
     "polars>=2.1.0",
     "pyarrow>=16.0.0",
-    "pybamm>=26.11.0.0",
+    "pybamm>=26.11.0.1",
     "pydantic>=2.14.4,<3",
     "pytz>=2026.5",
     "requests>=2.34.2",

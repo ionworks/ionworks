@@ -3,9 +3,12 @@
 from dataclasses import dataclass
 import os
 import sys
-from typing import Any
+from typing import Any, Literal
+import uuid
 
 from ..api._project_id import resolve_env_project_id
+from ..api.errors import IonworksError
+from ..api.models import create_or_get
 
 
 @dataclass
@@ -17,7 +20,7 @@ class Settings:
     client: Any | None = None
     #: Project the simulations are created in.
     project_id: str | None = None
-    #: Seconds to wait for a simulation or variable evaluation to finish.
+    #: Seconds a read waits for a simulation or variable evaluation to finish.
     timeout: float = 600
     #: Seconds between status polls.
     poll_interval: float = 2
@@ -26,9 +29,17 @@ class Settings:
     local: bool | None = None
     #: Solve again instead of reusing an identical earlier run in the project.
     force_rerun: bool = False
+    #: Print run links at submission and a line when a read starts waiting.
+    verbose: bool = True
+    #: Study every run is added to, by name or id; None adds runs to no study.
+    study: str | None = None
+    #: Store each run's output variables instead of its solver states.
+    outputs_only: bool = True
 
 
 _settings = Settings()
+#: Resolved study ids, by API URL, project and the ``study`` they were resolved from.
+_study_ids: dict[tuple[str, str, str], str] = {}
 
 
 def configure(
@@ -38,8 +49,11 @@ def configure(
     poll_interval: float | None = None,
     local: bool | None = None,
     force_rerun: bool | None = None,
+    verbose: bool | None = None,
+    study: str | Literal[False] | None = None,
+    outputs_only: bool | None = None,
 ) -> None:
-    """Set the client, project, polling or rerun behaviour for remote solves.
+    """Set the client, project, polling, rerun, storage or study for remote solves.
 
     Anything not passed keeps its current value. Without calling this, the client is
     built from ``IONWORKS_API_KEY`` / ``IONWORKS_API_URL`` and the project is read
@@ -52,7 +66,9 @@ def configure(
     project_id : str, optional
         Project to create simulations in.
     timeout : float, optional
-        Seconds to wait for a simulation or variable evaluation. Defaults to 600.
+        Seconds a read of a solution waits for its run, or for a variable's
+        evaluation, before raising ``TimeoutError``. The run keeps going on Ionworks,
+        and reading again waits again. Defaults to 600.
     poll_interval : float, optional
         Seconds between status polls. Defaults to 2.
     local : bool, optional
@@ -63,6 +79,18 @@ def configure(
         of reusing its result. The earlier simulation is restarted under the same id,
         and its stored result is cleared until the new run finishes. Stays in effect
         for every later solve until set back to False. Defaults to False.
+    verbose : bool, optional
+        Print each run's web-app link when it is submitted (the first ten of a
+        sweep), and a line when a read starts waiting for a run. Each solution's
+        ``url`` has its link either way. Defaults to True.
+    study : str or False, optional
+        Study to add every later run to, so a sweep or a session's runs are grouped
+        in the web app: a study name, created in the project if it has none by that
+        name, or a study id. Pass False to stop adding runs to a study. A run that
+        reuses an identical earlier one is added too, under the earlier run's id, and
+        stays in any study it was already in.
+    outputs_only : bool, optional
+        As in ``ionworks.api.SimulationClient.submit``. Defaults to True.
     """
     if client is not None:
         _settings.client = client
@@ -76,6 +104,18 @@ def configure(
         _settings.local = local
     if force_rerun is not None:
         _settings.force_rerun = force_rerun
+    if verbose is not None:
+        _settings.verbose = verbose
+    if study is False:
+        _settings.study = None
+    elif study is not None:
+        if not isinstance(study, str) or not study.strip():
+            raise ValueError(
+                f"study must be a study name or id, or False; got {study!r}."
+            )
+        _settings.study = study.strip()
+    if outputs_only is not None:
+        _settings.outputs_only = outputs_only
 
 
 def get_client() -> Any:
@@ -126,6 +166,53 @@ def get_project_id() -> str:
             "ionworks.pybamm.configure(project_id=...)."
         )
     return project_id
+
+
+def get_study_id(project_id: str) -> str | None:
+    """Return the id of the configured study in ``project_id``, or None.
+
+    A name is looked up in the project and the study created if it has none by that
+    name; an id must name a study in the project. Each is resolved once per server
+    and project.
+
+    Raises
+    ------
+    ValueError
+        If the configured study is an id that names no study in the project.
+    """
+    study = _settings.study
+    if study is None:
+        return None
+    client = get_client()
+    key = (str(getattr(client, "api_url", "")), project_id, study)
+    if key not in _study_ids:
+        _study_ids[key] = _resolve_study(client.study, project_id, study)
+    return _study_ids[key]
+
+
+def _resolve_study(studies: Any, project_id: str, study: str) -> str:
+    """Return the id of ``study``, a name or an id, in ``project_id``."""
+    try:
+        uuid.UUID(study)
+    except ValueError:
+        return create_or_get(
+            create=lambda: studies.create({"name": study}, project_id=project_id),
+            get_by_id=lambda study_id: studies.get(study_id, project_id=project_id),
+            find_by_name=lambda name: next(
+                iter(studies.list(project_id=project_id, name_exact=name)), None
+            ),
+            name=study,
+            resource_label="Study",
+        ).id
+    try:
+        return studies.get(study, project_id=project_id).id
+    except IonworksError as error:
+        if error.status_code != 404:
+            raise
+    raise ValueError(
+        f"No study with id {study} in project {project_id}. Pass a study name to "
+        "create one, or an id from client.study.list()."
+    )
 
 
 def is_local() -> bool:

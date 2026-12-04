@@ -8,6 +8,7 @@ PyBaMM-text parser converts it. Runs without a profile keep the text form.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import hashlib
 import json
 from numbers import Number
@@ -92,6 +93,56 @@ def check_termination(experiment: pybamm.Experiment) -> None:
         )
 
 
+#: What to do with a run Ionworks cannot express.
+_RUN_LOCALLY = "or solve locally with ionworks.pybamm.configure(local=True)"
+
+
+def check_steps(experiment: pybamm.Experiment) -> None:
+    """Refuse experiment steps Ionworks would run differently, before any upload.
+
+    Raises
+    ------
+    NotImplementedError
+        If a step is not a current, C-rate, power, voltage or rest step (a custom or
+        resistance step), ends on anything but voltage, current or C-rate (a custom
+        termination), or sets ``skip_ok=False``, which pybamm turns into an error
+        where Ionworks would skip the step.
+    """
+    import pybamm
+
+    # The step and termination classes the server runs; ``_text_step`` converts them.
+    steps = (
+        pybamm.step.Current,
+        pybamm.step.CRate,
+        pybamm.step.Voltage,
+        pybamm.step.Power,
+    )
+    terminations = (
+        pybamm.step.VoltageTermination,
+        pybamm.step.CurrentTermination,
+        pybamm.step.CRateTermination,
+    )
+    for step in experiment.steps:
+        if not isinstance(step, steps):
+            raise NotImplementedError(
+                f"Ionworks cannot run {type(step).__name__} steps yet; got {step!r}. "
+                f"Use current, C-rate, power, voltage or rest steps, {_RUN_LOCALLY}."
+            )
+        for term in step.termination:
+            if not isinstance(term, terminations):
+                raise NotImplementedError(
+                    f"Ionworks cannot end a step on {type(term).__name__} yet; step "
+                    f"{step!r} has {term!r}. End it on voltage, current or C-rate, "
+                    f"{_RUN_LOCALLY}."
+                )
+        if not step.skip_ok:
+            raise NotImplementedError(
+                "Ionworks skips a step that is already finished when it starts, as "
+                f"pybamm does by default, but step {step!r} sets skip_ok=False. "
+                f"Drop skip_ok=False, {_RUN_LOCALLY}."
+            )
+
+
 def needs_protocol(experiment: pybamm.Experiment, ambient: float) -> bool:
     """Whether an experiment has anything experiment text cannot carry.
 
@@ -152,6 +203,7 @@ def experiment_protocol(
     ambient: float,
     initial: float,
     cells_in_series: float = 1,
+    cutoffs: Mapping[str, float] | None = None,
 ) -> dict[str, Any]:
     """Convert an experiment to a UCP protocol dict.
 
@@ -173,6 +225,9 @@ def experiment_protocol(
         Cells in series, since pybamm compares voltage terminations and step
         voltage cut-offs with the battery voltage and the engine reads the cell
         voltage.
+    cutoffs : Mapping[str, float], optional
+        A custom model's voltage cut-offs by step direction, written into each step
+        with no voltage end of its own (see :func:`with_cutoffs`).
 
     Returns
     -------
@@ -207,6 +262,7 @@ def experiment_protocol(
                 converted.append(profiles[key])
             else:
                 converted.append(_text_step(step, previous, cells_in_series))
+            converted[-1] = with_cutoffs(converted[-1], cutoffs)
             if step.period is not None:
                 ((kind, params),) = converted[-1].items()
                 resolution = {"period": float(step.period)}
@@ -290,6 +346,10 @@ _NO_VOLTAGE = "1e9"
 _VOLTAGE_STOP = "Voltage termination"
 #: The block a scheduled window jumps to when it ends before its last step starts.
 _WINDOW_OVERRUN = "Scheduled window overrun"
+
+
+#: The stored column ``outside_ramps`` tells ramp steps from pybamm's by.
+AMBIENT_COLUMN = "Ambient temperature [degC]"
 
 
 def _ramp(temperature: float) -> dict[str, Any]:
@@ -476,8 +536,8 @@ def with_t_interp(protocol: dict[str, Any], t_interp: list[float]) -> dict[str, 
 def plain_solve_protocol(
     current: Any,
     duration: float,
-    lower_cutoff: float,
-    upper_cutoff: float,
+    lower_cutoff: float | None,
+    upper_cutoff: float | None,
     ramp_to: float | None = None,
 ) -> dict[str, Any]:
     """Convert a plain solve to a UCP protocol dict.
@@ -488,10 +548,10 @@ def plain_solve_protocol(
         ``Current function [A]``: a constant, or an interpolant over time.
     duration : float
         The last ``t_eval`` time, in seconds.
-    lower_cutoff, upper_cutoff : float
-        The parameter set's voltage cut-offs, which end a local solve and are
-        written into the step because the protocol engine does not apply the
-        model's voltage events.
+    lower_cutoff, upper_cutoff : float or None
+        The voltage cut-offs that end a local solve, written into the step because
+        the protocol engine does not apply the model's voltage events; None for a
+        direction the model has no cut-off for.
     ramp_to : float, optional
         The ambient temperature in °C, when the cell starts elsewhere; the protocol
         then opens by ramping to it.
@@ -514,10 +574,10 @@ def plain_solve_protocol(
         if current == 0:
             step = {"Rest": {"duration": duration, "ends": []}}
         else:
-            kind, end = (
-                ("Discharge", f"Voltage < {lower_cutoff}")
+            kind, cutoff, end = (
+                ("Discharge", lower_cutoff, f"Voltage < {lower_cutoff}")
                 if current > 0
-                else ("Charge", f"Voltage > {upper_cutoff}")
+                else ("Charge", upper_cutoff, f"Voltage > {upper_cutoff}")
             )
             value = abs(float(current))
             step = {
@@ -525,7 +585,7 @@ def plain_solve_protocol(
                     "mode": "Current",
                     "value": value,
                     "duration": duration,
-                    "ends": [end],
+                    "ends": [] if cutoff is None else [end],
                 }
             }
         return {"steps": [*opening, step]}
@@ -563,7 +623,14 @@ def plain_solve_protocol(
         current,
         "Current",
         duration,
-        [f"Voltage < {lower_cutoff}", f"Voltage > {upper_cutoff}"],
+        [
+            end
+            for end, cutoff in (
+                (f"Voltage < {lower_cutoff}", lower_cutoff),
+                (f"Voltage > {upper_cutoff}", upper_cutoff),
+            )
+            if cutoff is not None
+        ],
         drive_cycles,
     )
     return {"steps": [*opening, step], "drive_cycles": drive_cycles}
@@ -673,13 +740,8 @@ def _text_step(
         mode = "Power"
     elif "crate" in step_type:
         mode = "C-rate"
-    elif step_type == "rest":
+    else:  # A rest: check_steps admits no other step.
         mode = "Current"
-    else:
-        raise NotImplementedError(
-            f"{_POC_LIMIT} current, C-rate, power, voltage and rest steps; got "
-            f"{step!r}."
-        )
 
     if step_type == "rest" or (value == 0 and mode == "Current"):
         direction = "Rest"
@@ -694,11 +756,6 @@ def _text_step(
         variable = type(term).__name__.lower().replace("termination", "").capitalize()
         if variable == "Crate":
             variable = "C-rate"
-        if variable not in ("Voltage", "Current", "C-rate"):
-            raise NotImplementedError(
-                f"{_POC_LIMIT} voltage, current and C-rate step terminations; step "
-                f"{step!r} has {term!r}."
-            )
         operator = term.operator
         if variable == "Current" and operator is not None:
             # pybamm compares the signed current, the engine its magnitude.
@@ -726,6 +783,38 @@ def _text_step(
     return {
         direction: {"mode": mode, "value": value, "duration": duration, "ends": ends}
     }
+
+
+def with_cutoffs(
+    item: dict[str, Any], cutoffs: Mapping[str, float] | None
+) -> dict[str, Any]:
+    """``item``, ending at a custom model's voltage cut-offs unless it ends on voltage.
+
+    A charge or discharge step gets its direction's cut-off. A profile can change
+    direction mid-step, so it gets both, as a local solve stops at either event.
+    """
+    if not cutoffs:
+        return item
+    ((kind, params),) = item.items()
+    ends = list(params.get("ends") or [])
+    on_voltage = any(
+        isinstance(end, str) and end.startswith("Voltage ") for end in ends
+    )
+    if kind == "Rest" or params.get("mode") == "Voltage" or on_voltage:
+        return item
+    directions = (
+        ("discharge", "charge")
+        if kind == "DriveCycle"
+        else ("discharge" if kind == "Discharge" else "charge",)
+    )
+    added = [
+        f"Voltage {'<' if direction == 'discharge' else '>'} {cutoffs[direction]}"
+        for direction in directions
+        if direction in cutoffs
+    ]
+    if not added:
+        return item
+    return {kind: {**params, "ends": [*ends, *added]}}
 
 
 def _last_direction(previous: list[dict[str, Any]]) -> str:

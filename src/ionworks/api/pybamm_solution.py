@@ -1,22 +1,45 @@
 """The result of a pybamm simulation run on Ionworks, read like a pybamm.Solution."""
 
+import base64
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import cached_property
+import html
 from itertools import pairwise
+from pathlib import Path
 import threading
 import time
 from types import SimpleNamespace
 from typing import Any
+import warnings
 import weakref
 
 import numpy as np
 
-from ._pybamm_ucp import outside_ramps
+from ._pybamm_ucp import AMBIENT_COLUMN, outside_ramps
 from .errors import IonworksError
 
 _TIME = "Time [s]"
+#: Warnings skip these frames, so they point at the caller's code.
+_PACKAGE_DIR = str(Path(__file__).parents[1])
+#: Name fragments of the variables pybamm's voltage-components plot stacks.
+_VOLTAGE_COMPONENT_TERMS = (
+    "overpotential [V]",
+    "ohmic losses [V]",
+    "open-circuit potential [V]",
+    "open-circuit voltage [V]",
+)
 _STEP = "Step count"
 _CYCLE = "Cycle count"
+#: The metric holding the solver failure a run stopped at, keeping what solved.
+_SOLVER_ERROR = "Solver error"
+
+#: Values one spatial-variable request may return, as the server caps them.
+_MAX_SPATIAL_VALUES = 2_000_000
+#: Times one spatial-variable request may ask for.
+_MAX_SPATIAL_REQUEST_TIMES = 20_000
+#: Values one solution, cycle or step reads of a spatial variable; past it the read is
+#: sampled, with a warning.
+_MAX_SPATIAL_VIEW_VALUES = 10_000_000
 
 
 class RemoteVariable:
@@ -35,10 +58,136 @@ class RemoteVariable:
         self.entries = entries
         #: Alias of ``entries``, as on ``pybamm.ProcessedVariable``.
         self.data = entries
+        #: Number of spatial axes, and the (empty) domains, as on
+        #: ``pybamm.ProcessedVariable``.
+        self.dimensions = 0
+        self.domain: list[str] = []
+        self.domains: dict[str, list[str]] = {}
 
     def __call__(self, t: Any) -> np.ndarray:
         """Linearly interpolate the variable at time(s) ``t`` in seconds."""
         return np.interp(t, self._t, self.entries)
+
+
+class RemoteSpatialVariable:
+    """A variable on a 1D or 2D mesh of a remote solution, read like pybamm's.
+
+    ``entries`` is laid out as ``pybamm.ProcessedVariable.entries``: the spatial axes
+    in pybamm's order, then time (``x``, then ``t`` for an electrolyte concentration;
+    ``r``, ``x``, then ``t`` for a particle concentration), at the solution's times.
+    Between those times it is interpolated linearly, where pybamm interpolates the
+    solver output (cubically, with ``IDAKLUSolver``).
+
+    Parameters
+    ----------
+    meta : dict
+        The ``/simulations/{id}/spatial-variable`` response, without its values.
+    t : numpy.ndarray
+        The solution's times in seconds.
+    entries : numpy.ndarray
+        The values at ``t``, time last.
+    """
+
+    def __init__(self, meta: dict[str, Any], t: np.ndarray, entries: np.ndarray):
+        axes = meta["axes"]
+        self.name: str = meta["variable"]
+        self.dimensions: int = meta["dimensions"]
+        self.domains: dict[str, list[str]] = meta.get("domains") or {}
+        self.domain: list[str] = self.domains.get("primary") or [axes[0]["domain"]]
+        #: Boundaries between domains on the first axis, in metres.
+        self.internal_boundaries = list(meta.get("internal_boundaries") or [])
+        self._axis_names = [axis["name"] for axis in axes]
+        self._points = [np.asarray(axis["points"], dtype=float) for axis in axes]
+        # As pybamm, ``*_dim_pts`` are the mesh edges, which plots span.
+        self.first_dimension: str = axes[0]["name"]
+        self.first_dim_pts = np.asarray(axes[0]["edges"], dtype=float)
+        if self.dimensions == 2:
+            self.second_dimension: str = axes[1]["name"]
+            self.second_dim_pts = np.asarray(axes[1]["edges"], dtype=float)
+        #: The solution's times in seconds.
+        self.t_pts = np.asarray(t, dtype=float)
+        self.entries = entries
+        #: Alias of ``entries``, as on ``pybamm.ProcessedVariable``.
+        self.data = entries
+
+    def __call__(
+        self,
+        t: Any = None,
+        x: Any = None,
+        r: Any = None,
+        y: Any = None,
+        z: Any = None,
+        R: Any = None,
+        fill_value: float = np.nan,
+    ) -> np.ndarray:
+        """Interpolate the variable linearly at time(s) ``t`` and spatial points.
+
+        As ``pybamm.ProcessedVariable.__call__``: a scalar coordinate drops its axis
+        and an array keeps it; with no spatial point given every mesh point is
+        returned, and an axis omitted beside a given one also carries pybamm's
+        extrapolated point past each end; values beyond the mesh are extrapolated
+        linearly to its edges and ``fill_value`` past them, and times after the end
+        are ``fill_value``.
+
+        Parameters
+        ----------
+        t : float or array-like, optional
+            Times in seconds. Defaults to the solution's times.
+        x, r, y, z, R : float or array-like, optional
+            Points along the variable's spatial axes, in metres.
+        fill_value : float, optional
+            Value outside the solution's times and the mesh. Defaults to NaN.
+
+        Returns
+        -------
+        numpy.ndarray
+            The values, spatial axes first, then time.
+
+        Raises
+        ------
+        ValueError
+            If a point is given along an axis the variable does not vary along, or a
+            time is before the solution's first.
+        """
+        given = {"x": x, "r": r, "y": y, "z": z, "R": R}
+        given = {name: value for name, value in given.items() if value is not None}
+        if unknown := sorted(set(given) - set(self._axis_names)):
+            raise ValueError(
+                f"'{self.name}' varies along {', '.join(self._axis_names)}, not "
+                f"{', '.join(unknown)}."
+            )
+        times = self.t_pts if t is None else np.atleast_1d(np.asarray(t, float))
+        if times.size and times.min() < self.t_pts[0] - _tolerance(self.t_pts):
+            raise ValueError(
+                "The interpolation points must be greater than or equal to the "
+                "initial solution time"
+            )
+        # At the solution's own times, entries keep both sides of a step boundary.
+        values = (
+            self.entries
+            if t is None
+            else _interp_axis(
+                self.t_pts, self.entries, times, axis=-1, fill_value=fill_value
+            )
+        )
+        # Last axis first, so dropping one leaves the earlier axes' indices intact.
+        for axis in reversed(range(self.dimensions) if given else ()):
+            points, extended = _extend(self._points[axis], values, axis)
+            name = self._axis_names[axis]
+            if name not in given:
+                # pybamm keeps an omitted axis on its extrapolation points too, one
+                # past each end of the mesh, once any spatial point is given.
+                values = extended
+                continue
+            query = np.asarray(given[name], dtype=float)
+            values = _interp_axis(
+                points, extended, np.atleast_1d(query), axis=axis, fill_value=fill_value
+            )
+            if query.ndim == 0:
+                values = np.take(values, 0, axis=axis)
+        if times.size == 1:
+            values = values[..., 0]
+        return values
 
 
 class _Readable:
@@ -53,10 +202,25 @@ class _Readable:
         """Solution times in seconds."""
         return self._root._report(self._root._stored_t(), self._steps)
 
-    def __getitem__(self, name: str) -> RemoteVariable:
-        values = self._root._report(self._root._run_values(name), self._steps)
+    def __getitem__(self, name: str) -> RemoteVariable | RemoteSpatialVariable:
+        root = self._root
+        if root._read_spatial(name):
+            self._read[name] = None
+            t, values = root._spatial_view(name, self._steps)
+            return RemoteSpatialVariable(root._spatial[name], t, values)
+        values = root._report(root._run_values(name), self._steps)
         self._read[name] = None
         return RemoteVariable(self.t, values)
+
+    @property
+    def all_models(self) -> list[Any]:
+        """The run's model, as ``pybamm.Solution.all_models`` lists a solution's."""
+        if self._root._model is None:
+            raise _Unsupported(
+                f"Simulation {self._root.simulation_id} was not given its model, so "
+                "Solution.all_models is unknown."
+            )
+        return [self._root._model]
 
     @property
     def data(self) -> dict[str, np.ndarray]:
@@ -74,9 +238,6 @@ class _Readable:
         cycles_and_steps: bool = True,
     ) -> dict[str, np.ndarray]:
         """Variables as a dict of arrays, as ``pybamm.Solution.get_data_dict``.
-
-        Only scalar variables can be read remotely; a spatial one raises
-        ``KeyError`` with the server's reason.
 
         Parameters
         ----------
@@ -135,34 +296,66 @@ class _Readable:
             self, filename, variables, to_format, short_names
         )
 
-    def plot(self, output_variables: list[str] | None = None, show: bool = True) -> Any:
-        """Plot scalar variables against time, one panel each.
+    def plot(
+        self,
+        output_variables: list[str] | None = None,
+        show_plot: bool = True,
+        **kwargs: Any,
+    ) -> Any:
+        """Plot variables with ``pybamm.QuickPlot``, as ``pybamm.Solution.plot`` does.
 
         Parameters
         ----------
         output_variables : list of str, optional
-            Variables to plot. Defaults to voltage and current.
-        show : bool, optional
-            Whether to call ``matplotlib.pyplot.show``. Defaults to True.
+            Variables to plot. Defaults to the model's default plot variables, or
+            voltage and current when the model is not known.
+        show_plot : bool, optional
+            Whether to show the plot. Defaults to True.
+        **kwargs
+            Other ``pybamm.QuickPlot`` arguments.
 
         Returns
         -------
-        matplotlib.figure.Figure
-            The figure.
+        pybamm.QuickPlot
+            The plot.
         """
-        import matplotlib.pyplot as plt
+        from ._pybamm_plot import dynamic_plot
 
-        names = output_variables or ["Voltage [V]", "Current [A]"]
-        fig, axes = plt.subplots(len(names), 1, sharex=True, squeeze=False)
-        t = self.t
-        for ax, name in zip(axes[:, 0], names, strict=True):
-            ax.plot(t, self[name].entries)
-            ax.set_ylabel(name)
-        axes[-1, 0].set_xlabel(_TIME)
-        fig.tight_layout()
-        if show:
-            plt.show()
-        return fig
+        return dynamic_plot(
+            self, output_variables=output_variables, show_plot=show_plot, **kwargs
+        )
+
+    def plot_voltage_components(self, *args: Any, **kwargs: Any) -> Any:
+        """Plot the overpotentials that make up the voltage, as pybamm does.
+
+        Takes ``pybamm.Solution.plot_voltage_components``'s arguments. The components
+        are evaluated on Ionworks in one request.
+        """
+        import pybamm
+
+        model = self.all_models[0]
+        # Every scalar overpotential and open-circuit term, a superset of what
+        # either layout of the plot reads.
+        self._root._evaluate_missing(
+            [
+                "Time [h]",
+                "Voltage [V]",
+                "Battery voltage [V]",
+                *(
+                    name
+                    for name, symbol in model.variables.items()
+                    if symbol.domain in ([], ["current collector"])
+                    and any(term in name for term in _VOLTAGE_COMPONENT_TERMS)
+                ),
+            ]
+        )
+
+        class Holder(pybamm.BaseSimulation):
+            # pybamm's plot takes a pybamm.Solution, or any simulation's solution.
+            def __init__(self, solution: _Readable) -> None:
+                self._solution = solution
+
+        return pybamm.plot_voltage_components(Holder(self), *args, **kwargs)
 
     def __getattr__(self, name: str) -> Any:
         if name.startswith("_"):
@@ -176,12 +369,12 @@ class _Readable:
 class RemoteSolution(_Readable):
     """A simulation run on Ionworks, read like a ``pybamm.Solution``.
 
-    The first read of ``t`` or a variable waits for the run. A variable not stored is
-    evaluated on the server on first read; list it in the simulation's
-    ``output_variables`` to store it with every run of a sweep instead.
+    The first read of ``t`` or a variable waits for the run. As with pybamm's solver
+    ``output_variables``, a run that kept only its outputs raises ``KeyError`` for
+    any other variable; one that kept its states evaluates it on the server.
 
-    ``"Discharge capacity [A.h]"`` is pybamm's, signed and continuous over the run:
-    the result's ``"Capacity [A.h]"``, not its stored per-step column.
+    Discharge capacity and energy and both throughputs are pybamm's run-long values,
+    not the stored per-step columns of the same names.
 
     ``cycles`` holds one solution per experiment cycle, and each cycle's ``steps`` one
     per step, as in pybamm.
@@ -200,15 +393,22 @@ class RemoteSolution(_Readable):
         within the step only, so values are close to a local solve's, not equal.
         Defaults to the stored times.
     timeout : float, optional
-        Seconds to wait for the run, or for a variable's evaluation. Defaults to 600.
+        Seconds a read waits for the run, or for a variable's evaluation, before
+        raising ``TimeoutError``; the run keeps going, and reading again waits again.
+        Set ``timeout`` on the solution to change it. Defaults to 600.
     poll_interval : float, optional
         Seconds between status polls. Defaults to 2.
+    project_id : str, optional
+        Project the run is in, for its ``url``. Defaults to the client's.
+    verbose : bool, optional
+        Print a line when a read starts waiting for the run. Defaults to True.
     experiment : bool, optional
         Whether the run came from a ``pybamm.Experiment``. Without one ``cycles`` is
         empty, as for a plain pybamm solve. Defaults to True.
     model : pybamm.BaseModel, optional
         The run's model. With it ``summary_variables`` is pybamm's, over the model's
-        summary variables; without it any scalar variable can be summarised.
+        summary variables, and a variable is known to be spatial or scalar without
+        asking the server; without it any scalar variable can be summarised.
     esoh_solver : pybamm.lithium_ion.ElectrodeSOHSolver, optional
         Solves each cycle's eSOH summary variables locally, as pybamm does. Needs
         ``model``. Defaults to None, for no eSOH variables.
@@ -234,6 +434,8 @@ class RemoteSolution(_Readable):
         period: float | list[list[float | None]] | None = None,
         timeout: float = 600,
         poll_interval: float = 2,
+        project_id: str | None = None,
+        verbose: bool = True,
         experiment: bool = True,
         model: Any = None,
         esoh_solver: Any = None,
@@ -248,6 +450,9 @@ class RemoteSolution(_Readable):
         self._period = period
         self.timeout = timeout
         self.poll_interval = poll_interval
+        self._project_id = project_id
+        self.verbose = verbose
+        self._url: str | None = None
         self._experiment = experiment
         self._model = model
         self._esoh_solver = esoh_solver
@@ -255,6 +460,15 @@ class RemoteSolution(_Readable):
         self._save_at_cycles = save_at_cycles
         self._planned_cycles = planned_cycles
         self._columns: _Columns | None = None
+        #: The solver failure the run stopped at, as ``(message,)`` once read, with
+        #: ``(None,)`` for a run that did not stop at one.
+        self._stopped_at: tuple[str | None] | None = None
+        #: Spatial variables found so far: the server's description, without values.
+        self._spatial: dict[str, dict[str, Any]] = {}
+        #: Each spatial variable's stored rows read so far, and its values there.
+        self._spatial_rows: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        #: Variables the server said are scalars, when the model could not say.
+        self._scalars: set[str] = set()
         #: Per step: the stored rows it spans and the times it is reported at, None
         #: for the stored times.
         self._segments: list[tuple[slice, np.ndarray | None]] | None = None
@@ -272,6 +486,8 @@ class RemoteSolution(_Readable):
         self._settled = False
         #: The download its batch started ahead of this run's read, held until then.
         self._ahead: Future[Any] | None = None
+        #: The stored summary its batch started fetching ahead of this run's read.
+        self._summary_ahead: Future[Any] | None = None
         self._batch = _Batch([self])
 
     def wait(self) -> "RemoteSolution":
@@ -281,10 +497,131 @@ class RemoteSolution(_Readable):
         -------
         RemoteSolution
             This solution, for chaining.
+
+        Raises
+        ------
+        ionworks.pybamm.RemoteSolverError
+            If the solver could not solve the model: a ``pybamm.SolverError``.
+        IonworksError
+            If the run failed for any other reason, or was canceled.
+        TimeoutError
+            If the run is still queued or running at ``timeout``.
         """
         if not self._complete:
             self._batch.wait_for(self)
         return self
+
+    def cancel(self) -> bool:
+        """Stop the run on Ionworks, so it holds no more credit.
+
+        Reading the solution afterwards raises :class:`IonworksError`, saying the
+        run was canceled. A run that has already finished is left as it is.
+
+        Returns
+        -------
+        bool
+            True if this stopped the run, False if it had already finished.
+
+        Raises
+        ------
+        IonworksError
+            If the server refuses the cancel, or cannot find a run still going.
+        """
+        from .simulation import _RUNNING_STATUSES
+
+        if self._complete:
+            return False
+        try:
+            self._client.post(f"/simulations/{self.simulation_id}/cancel", {})
+        except IonworksError as error:
+            if error.status_code != 404:
+                raise
+            # A run that has already finished has no job left to cancel, which the
+            # server reports as not found; anything else not found is an error.
+            statuses = self._client.simulation.get_statuses([self.simulation_id])
+            status = statuses[0].get("status") if statuses else None
+            if status is None or status in _RUNNING_STATUSES:
+                raise
+            # The next read uses what this saw instead of polling again.
+            self._complete = status == "completed"
+            self._settled = not self._complete
+            return False
+        self._settled = True
+        return True
+
+    @property
+    def solver_error(self) -> str | None:
+        """The solver failure the run stopped at, or None if it ran to its end.
+
+        A run whose solver failed after its first step keeps the steps solved before
+        the failure, as pybamm's experiment solve does, and holds the message here.
+        Read before anything else, it reads the run's record, not its time series.
+        """
+        if self._stopped_at is None:
+            if self._columns is None:
+                self.wait()
+                self._note_stop(
+                    _read_solver_error(self._client, self.simulation_id)
+                    if self._experiment
+                    else None
+                )
+            else:
+                self._note_stop(self._columns.solver_error)
+        return self._stopped_at[0]
+
+    def _unknown_stop(self) -> bool:
+        """Whether the run may have stopped at a solver failure not yet read.
+
+        Only a run from an experiment can stop at one and keep what solved.
+        """
+        return self._experiment and self._stopped_at is None
+
+    def _note_stop(self, solver_error: str | None) -> None:
+        """Keep the run's solver failure, warning on the first read that finds one.
+
+        Every read path calls this, so a sweep that reads only summaries still hears
+        that a run stopped early.
+
+        Parameters
+        ----------
+        solver_error : str or None
+            The solver's message, or None if the run did not stop at a failure.
+        """
+        if self._stopped_at is not None:
+            return
+        self._stopped_at = (solver_error,)
+        if solver_error is not None:
+            # pybamm logs the failure and returns what solved; say so louder, since a
+            # sweep reads on past it.
+            warnings.warn(
+                f"Simulation {self.simulation_id} stopped early: its solver failed, "
+                "so it holds only the steps solved before the failure, as pybamm's "
+                f"experiment solve returns them.\n{solver_error}",
+                skip_file_prefixes=(_PACKAGE_DIR,),
+            )
+
+    @property
+    def url(self) -> str:
+        """Link to the run in the Ionworks web app."""
+        if self._url is None:
+            self._url = self._client.urls.simulation(
+                self.simulation_id, project_id=self._project_id
+            )
+        return self._url
+
+    def __repr__(self) -> str:
+        return f"<RemoteSolution {self._url or self.simulation_id}>"
+
+    def _repr_html_(self) -> str:
+        try:
+            url = html.escape(self.url)
+        except (IonworksError, ValueError):
+            # A notebook shows the plain repr rather than fail over a link.
+            return html.escape(repr(self))
+        return (
+            f'RemoteSolution <a href="{url}" target="_blank">'
+            f"{html.escape(self.simulation_id)}</a>"
+        )
 
     def __getstate__(self) -> dict[str, Any]:
         """Leave out the batch and any download ahead, which do not pickle.
@@ -292,11 +629,15 @@ class RemoteSolution(_Readable):
         Returns
         -------
         dict[str, Any]
-            The solution's attributes, without its batch or download ahead.
+            The solution's attributes, without its batch, download ahead or spatial
+            values read so far.
         """
         state = self.__dict__.copy()
         state.pop("_batch", None)
         state.pop("_ahead", None)
+        state.pop("_summary_ahead", None)
+        # Spatial values read so far can be large; a copy reads them again.
+        state.pop("_spatial_rows", None)
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -305,11 +646,24 @@ class RemoteSolution(_Readable):
         Parameters
         ----------
         state : dict[str, Any]
-            Attributes from ``__getstate__``, or from a pickle made before batches,
-            which has no ``_settled``.
+            Attributes from ``__getstate__``, or from an older pickle, which may have
+            no ``_settled``, ``_url``, ``_project_id`` or ``verbose``.
         """
-        super().__setstate__({"_settled": False, **state})
+        super().__setstate__(
+            {
+                "_settled": False,
+                "_url": None,
+                "_project_id": None,
+                "verbose": True,
+                "_spatial": {},
+                "_spatial_rows": {},
+                "_scalars": set(),
+                "_stopped_at": None,
+                **state,
+            }
+        )
         self._ahead = None
+        self._summary_ahead = None
         self._batch = _Batch([self])
 
     @property
@@ -367,17 +721,27 @@ class RemoteSolution(_Readable):
 
         A ``pybamm.SummaryVariables`` when the model is known, otherwise a
         :class:`RemoteSummaryVariables`. None for a run without an experiment.
+
+        With the model, a run that stored its summary (eSOH included) is read from
+        that table alone, and the first read in a batch fetches every finished run's
+        at once. A run stored without one is summarised here from its time series.
         """
         if not self._experiment:
             return None
         if self._model is None:
             return RemoteSummaryVariables(self._every_cycle())
+        stored = _stored_summary(self, self._batch.fetch_summary(self))
+        return stored if stored is not None else self._cycle_summary()
+
+    def _cycle_summary(self) -> Any:
+        """pybamm's summary variables, computed here from each cycle's first and last
+        stored states, which needs the whole time series."""
         import pybamm
 
         # One evaluation job for everything the summary reads, not one per variable.
         names = list(self._model.summary_variables)
         if self._esoh_solver is not None:
-            names += [name for name in _ESOH_INPUTS if name in self._model.variables]
+            names += [name for name in ESOH_INPUTS if name in self._model.variables]
         self._evaluate_missing(names)
         cycles = [
             pybamm.SummaryVariables(
@@ -407,14 +771,16 @@ class RemoteSolution(_Readable):
         if self._columns is None:
             self.wait()
             try:
-                self._columns = self._batch.fetch(self)
+                columns = self._batch.fetch(self)
             except IonworksError as error:
                 if error.status_code != 404:
                     raise
                 # A rerun clears stored results, maybe after a poll saw this run done.
                 self._complete = False
                 self.wait()
-                self._columns = self._batch.fetch(self)
+                columns = self._batch.fetch(self)
+            self._note_stop(columns.solver_error)
+            self._columns = columns
         return self._columns
 
     def _stored_t(self) -> np.ndarray:
@@ -495,10 +861,8 @@ class RemoteSolution(_Readable):
             matched += planned[:stored]
         return matched
 
-    def _report(
-        self, entries: np.ndarray, steps: slice | list[slice] = slice(None)
-    ) -> np.ndarray:
-        """Return stored-row ``entries`` over ``steps`` at the reported times."""
+    def _picked(self, steps: slice | list[slice]) -> np.ndarray:
+        """The indices of ``steps``' segments a solution over them reports."""
         every = self._step_segments()
         if isinstance(steps, list):
             picked = np.concatenate([np.arange(len(every))[part] for part in steps])
@@ -509,21 +873,31 @@ class RemoteSolution(_Readable):
             # As pybamm adds solutions: a step finished at its start adds no point
             # beside a solved one.
             picked = picked[~skipped]
-        elif self._period is None and isinstance(steps, slice):
-            return entries[every[picked[0]][0].start : every[picked[-1]][0].stop]
-        segments = [every[i] for i in picked]
+        return picked
+
+    def _report(
+        self, entries: np.ndarray, steps: slice | list[slice] = slice(None)
+    ) -> np.ndarray:
+        """Return stored-row ``entries`` (time last) over ``steps`` at the reported
+        times."""
+        every = self._step_segments()
+        picked = self._picked(steps)
+        if self._period is None and (np.diff(picked) == 1).all():
+            return entries[..., every[picked[0]][0].start : every[picked[-1]][0].stop]
         stored = self._stored_t()
         return np.concatenate(
             [
-                entries[rows]
+                entries[..., rows]
                 if times is None
-                else np.interp(times, stored[rows], entries[rows])
-                for rows, times in segments
-            ]
+                else _interp_time(times, stored[rows], entries[..., rows])
+                for rows, times in (every[i] for i in picked)
+            ],
+            axis=-1,
         )
 
     def _run_values(self, name: str) -> np.ndarray:
-        """Return ``name`` over every stored row, evaluating it if it is not stored."""
+        """Return ``name`` over every stored row, time last, evaluating it if it is
+        not stored."""
         columns = self._stored()
         if name == "Discharge capacity [A.h]" and name in columns:
             # The stored column restarts every step; the result's continuous signed
@@ -534,6 +908,15 @@ class RemoteSolution(_Readable):
                     "pybamm's signed discharge capacity cannot be read from it."
                 )
             return columns["Capacity [A.h]"]
+        if name == "Discharge energy [W.h]" and name in columns:
+            if "Charge energy [W.h]" not in columns:
+                raise NotImplementedError(
+                    f"Simulation {self.simulation_id} stores no charge energy, so "
+                    "pybamm's signed discharge energy cannot be read from it."
+                )
+            return columns.chained(name, "Charge energy [W.h]", -1)
+        if pair := _throughput_pair(name, columns):
+            return columns.chained(*pair, 1)
         if name not in columns:
             self._evaluate_missing([name])
         if name in self._failed:
@@ -552,11 +935,31 @@ class RemoteSolution(_Readable):
         missing = [
             name
             for name in dict.fromkeys(names)
-            if name not in columns and name not in self._failed
+            if name not in columns
+            and name not in self._failed
+            and not _throughput_pair(name, columns)
+            and not self._read_spatial(name)
         ]
         if not missing:
             return
-        response = self._post_evaluate(missing)
+        try:
+            response = self._post_evaluate(missing)
+        except IonworksError as error:
+            detail = (error.data or {}).get("detail") or {}
+            if error.status_code != 400 or "not_kept" not in detail:
+                raise
+            # As pybamm's solver output_variables: only what was kept can be read.
+            reason = (
+                f"not part of the solve. Simulation {self.simulation_id} kept only "
+                f"{', '.join(detail['kept'])}. Solve again with it in the solver's "
+                "output_variables (a new run), or call "
+                "ionworks.pybamm.configure(outputs_only=False) to keep every state."
+            )
+            self._failed.update(dict.fromkeys(detail["not_kept"], reason))
+            missing = [name for name in missing if name not in self._failed]
+            if not missing:
+                return
+            response = self._post_evaluate(missing)
         if _is_accepted(response):
             self._wait_for_evaluation(missing, _job_id(response))
             missing = [name for name in missing if name not in self._failed]
@@ -573,6 +976,159 @@ class RemoteSolution(_Readable):
             if series.get(name) is not None:
                 columns[name] = _as_float_array(series[name])
 
+    def _model_says_spatial(self, name: str) -> bool | None:
+        """Whether the model's ``name`` varies in space; None when it cannot say."""
+        variables = getattr(self._model, "variables", None)
+        if variables is None or name not in variables:
+            return None
+        domain = list(variables[name].domain)
+        if domain == ["current collector"]:
+            # A current collector is one point unless the model meshes it.
+            options = getattr(self._model, "options", None) or {}
+            return options.get("dimensionality", 0) != 0
+        return bool(domain)
+
+    def _read_spatial(self, name: str) -> bool:
+        """Whether ``name`` is a spatial variable, learning its description if so.
+
+        The model says whether it is; without one, the server is asked, and a
+        variable it calls a scalar, or cannot read spatially, is left for
+        ``/evaluate``.
+
+        Returns
+        -------
+        bool
+            Whether ``name`` is spatial, and now in ``_spatial``.
+
+        Raises
+        ------
+        KeyError
+            If the server cannot serve ``name``: an unknown variable, one on a
+            current-collector or unstructured mesh, or a run with no stored states.
+        IonworksError
+            If the model says ``name`` is spatial and the server has no spatial reads.
+        """
+        if name in self._spatial:
+            return True
+        spatial = self._model_says_spatial(name)
+        columns = self._stored()
+        # A throughput is summed from stored columns, so it is never read spatially.
+        if (
+            spatial is False
+            or name in self._scalars
+            or name in columns
+            or _throughput_pair(name, columns)
+        ):
+            return False
+        try:
+            probe = self._post_spatial(name, self._stored_t()[:1])
+        except IonworksError as error:
+            if spatial is None and (
+                error.status_code in (404, 405)
+                or (error.status_code == 400 and "is a scalar" in error.message)
+            ):
+                # No stored states or no spatial route: ``/evaluate`` re-runs the run.
+                self._scalars.add(name)
+                return False
+            if error.status_code in (404, 405) and error.error_code is None:
+                # The server answered for the route itself, not for this simulation.
+                raise IonworksError(
+                    f"'{name}' varies in space, and this Ionworks server is too old "
+                    "to read spatial variables. Read or plot scalar variables, such "
+                    "as 'Voltage [V]', until it is updated.",
+                    status_code=error.status_code,
+                ) from error
+            if error.status_code in (400, 404):
+                raise KeyError(f"{name}: {error.message}") from error
+            raise
+        probe.pop("values")
+        self._spatial[name] = probe
+        return True
+
+    def _spatial_view(
+        self, name: str, steps: slice | list[slice]
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """``name`` over ``steps``: its times and values, time last.
+
+        Every stored row of ``steps`` is read, unless that is more than
+        ``_MAX_SPATIAL_VIEW_VALUES`` values; then each step's first and last row and a
+        spread between are, with a warning, and the times are those rows'.
+        """
+        every = self._step_segments()
+        segments = [every[i] for i in self._picked(steps)]
+        rows = np.concatenate([np.arange(r.start, r.stop) for r, _ in segments])
+        per_time = int(np.prod(self._spatial[name]["shape"][:-1]))
+        fits = max(_MAX_SPATIAL_VIEW_VALUES // max(per_time, 1), 1)
+        stored = self._stored_t()
+        if len(rows) > fits:
+            kept = _sample_rows([r for r, _ in segments], rows, fits)
+            warnings.warn(
+                f"'{name}' has {per_time} values per time, too many to read at all "
+                f"{len(rows)} stored times here, so it is read at {len(kept)} of them "
+                "(each step's first and last, and a spread between); its t_pts and "
+                "entries are at those times, not the solution's t. Read it from a "
+                "cycle or step to get every stored time.",
+                stacklevel=3,
+            )
+            return stored[kept], self._spatial_at(name, kept)
+        values = self._spatial_at(name, rows)
+        reported, start = [], 0
+        for step, times in segments:
+            part = values[..., start : start + step.stop - step.start]
+            start += step.stop - step.start
+            reported.append(
+                part if times is None else _interp_time(times, stored[step], part)
+            )
+        return self._report(stored, steps), np.concatenate(reported, axis=-1)
+
+    def _spatial_at(self, name: str, rows: np.ndarray) -> np.ndarray:
+        """``name`` at stored ``rows``, time last, reading the rows not read yet.
+
+        Where two steps meet, the time is stored twice (or an ulp apart) and the
+        server reads both sides only when both copies are in one request, so each row
+        is read with its partner.
+
+        Raises
+        ------
+        KeyError
+            If the server cannot serve ``name``, or one time's values with its
+            partner's are more than one request carries.
+        """
+        stored = self._stored_t()
+        have, values = self._spatial_rows.get(name, (np.zeros(0, dtype=int), None))
+        missing = np.setdiff1d(rows, have)
+        if missing.size:
+            close = np.flatnonzero(np.diff(stored) <= _tolerance(stored))
+            partners = np.concatenate(
+                [close[np.isin(close + 1, missing)], close[np.isin(close, missing)] + 1]
+            )
+            missing = np.setdiff1d(np.union1d(missing, partners), have)
+            per_time = int(np.prod(self._spatial[name]["shape"][:-1]))
+            budget = min(_MAX_SPATIAL_REQUEST_TIMES, _MAX_SPATIAL_VALUES // per_time)
+            try:
+                read = [
+                    _decode(self._post_spatial(name, stored[chunk]))
+                    for chunk in _chunks(stored[missing], budget, missing)
+                ]
+            except ValueError as error:
+                raise KeyError(f"{name}: {error}") from error
+            except IonworksError as error:
+                if error.status_code in (400, 404):
+                    raise KeyError(f"{name}: {error.message}") from error
+                raise
+            read = np.concatenate(read, axis=-1)
+            have = np.concatenate([have, missing])
+            values = read if values is None else np.concatenate([values, read], -1)
+            order = np.argsort(have)
+            have, values = have[order], values[..., order]
+            self._spatial_rows[name] = (have, values)
+        return values[..., np.searchsorted(have, rows)]
+
+    def _post_spatial(self, name: str, times: np.ndarray) -> dict[str, Any]:
+        return self._client.simulation.spatial_variable(
+            self.simulation_id, name, times.tolist()
+        )
+
     def _wait_for_evaluation(self, names: list[str], job_id: str) -> None:
         label = ", ".join(f"'{name}'" for name in names)
         deadline = time.monotonic() + self.timeout
@@ -582,8 +1138,9 @@ class RemoteSolution(_Readable):
                 break
             if time.monotonic() >= deadline:
                 raise TimeoutError(
-                    f"Evaluating {label} did not finish within {self.timeout}s "
-                    f"(job {job_id})."
+                    f"Evaluating {label} did not finish within {self.timeout:g} s "
+                    f"(job {job_id}). It keeps running on Ionworks: read the variable "
+                    "again to keep waiting, or raise the solution's timeout."
                 )
             time.sleep(self.poll_interval)
         if job.is_failed:
@@ -648,6 +1205,8 @@ class _Batch:
     def __init__(self, members: list[RemoteSolution]) -> None:
         self._members = [weakref.ref(member) for member in members]
         self._lock = threading.Lock()
+        #: Whether a read has said it is waiting, which it says once per batch.
+        self._announced = False
 
     def _alive(self, start: int = 0) -> list[RemoteSolution]:
         return [m for ref in self._members[start:] if (m := ref()) is not None]
@@ -696,23 +1255,43 @@ class _Batch:
                     m._settled = True
             if member._complete:
                 return
-            if statuses.get(member.simulation_id) not in _RUNNING_STATUSES:
+            status = statuses.get(member.simulation_id)
+            if status not in _RUNNING_STATUSES:
                 break
+            if member.verbose and not self._announced:
+                self._announced = True
+                print(
+                    f"Waiting for Ionworks simulation {member.simulation_id} "
+                    f"({status}). Interrupting stops the wait, not the run; "
+                    "solution.cancel() stops the run."
+                )
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(
-                    f"Simulation {member.simulation_id} did not complete within "
-                    f"{member.timeout} seconds"
+                    f"Simulation {member.simulation_id} is still {status} after "
+                    f"{member.timeout:g} s. It keeps running on Ionworks: read the "
+                    "solution again to keep waiting, raise its timeout (solution."
+                    "timeout = ...) to wait longer, or collect it later with "
+                    f"client.simulation.solution({member.simulation_id!r})."
                 )
             time.sleep(min(member.poll_interval, remaining))
         # Failed, canceled, or no job to report (results from before jobs). The
         # second's floor lets a run settled at the deadline say why.
-        simulations.wait_for_completion(
-            member.simulation_id,
-            timeout=max(deadline - time.monotonic(), 1.0),
-            poll_interval=member.poll_interval,
-            verbose=False,
-        )
+        try:
+            simulations.wait_for_completion(
+                member.simulation_id,
+                timeout=max(deadline - time.monotonic(), 1.0),
+                poll_interval=member.poll_interval,
+                verbose=False,
+            )
+        except IonworksError as error:
+            if error.error_code != "JOB_FAILED":
+                raise
+            if error.data["detail"].get("job_error_code") != "SOLVER_ERROR":
+                raise
+            from ._pybamm_errors import remote_solver_error
+
+            raise remote_solver_error()(error.data) from error
         member._complete = True
 
     def fetch(self, member: RemoteSolution) -> "_Columns":
@@ -749,19 +1328,219 @@ class _Batch:
                 for other in unread[:_READ_AHEAD]:
                     if other._ahead is None:
                         other._ahead = _download_pool().submit(
-                            other._client.simulation._time_series, other.simulation_id
+                            _download,
+                            other._client,
+                            other.simulation_id,
+                            other._unknown_stop(),
                         )
             ahead = member._ahead
         if ahead is not None and ahead.exception() is None:
-            frame = ahead.result()
+            frame, solver_error = ahead.result()
         else:
-            frame = member._client.simulation._time_series(member.simulation_id)
-        columns = _Columns(frame)
+            frame, solver_error = _download(
+                member._client, member.simulation_id, member._unknown_stop()
+            )
+        columns = _Columns(frame, solver_error)
         with self._lock:
             member._ahead = None
             if member._columns is None:
                 member._columns = columns
             return member._columns
+
+    def fetch_summary(self, member: RemoteSolution) -> dict[str, np.ndarray] | None:
+        """Return ``member``'s stored summary table, fetching every finished run's.
+
+        A summary table is small, so the first summary read starts a fetch for each
+        finished run of the batch not yet read; a sweep's summaries then arrive
+        together rather than one request after another. A read waits only for its
+        own fetch, and one ahead that failed is tried again. A fetch that fails again
+        reads as a run without a table, which is summarised from its series. Each
+        fetch also reads the run's record, so a run that stopped early warns here.
+
+        Parameters
+        ----------
+        member : RemoteSolution
+            The solution whose summary is read.
+
+        Returns
+        -------
+        dict[str, numpy.ndarray] or None
+            The stored summary by variable, or None for a run stored without one.
+        """
+        member.wait()
+        with self._lock:
+            for other in self._alive():
+                if (
+                    other is not member
+                    and other._complete
+                    and other._summary_ahead is None
+                    and other._model is not None
+                    and other._experiment
+                    and "summary_variables" not in other.__dict__
+                ):
+                    other._summary_ahead = _download_pool().submit(
+                        _read_summary, other._client, other.simulation_id
+                    )
+            ahead, member._summary_ahead = member._summary_ahead, None
+        if ahead is not None and ahead.exception() is None:
+            table, solver_error = ahead.result()
+        else:
+            try:
+                table, solver_error = _read_summary(
+                    member._client, member.simulation_id
+                )
+            except IonworksError:
+                # The table only makes the read faster; the series still answers it.
+                return None
+        # This path never downloads the series, so it says itself that a run stopped.
+        member._note_stop(solver_error)
+        return table
+
+
+def _stored_summary(
+    solution: RemoteSolution, table: dict[str, np.ndarray] | None
+) -> Any:
+    """``table`` as the ``pybamm.SummaryVariables`` the solution's cycles would give.
+
+    Parameters
+    ----------
+    solution : RemoteSolution
+        The run the table was stored for, with its model.
+    table : dict[str, numpy.ndarray] or None
+        The stored summary by variable, with ``"Cycle number"``.
+
+    Returns
+    -------
+    pybamm.SummaryVariables or None
+        The summary, or None when there is no table or it lacks a variable this
+        solution's summary has: then the summary is computed from the time series.
+    """
+    if table is None:
+        return None
+    import pybamm
+
+    model = solution._model
+    esoh_solver = solution._esoh_solver
+    calc_esoh = (
+        esoh_solver is not None
+        and isinstance(model, pybamm.lithium_ion.BaseModel)
+        and model.options.electrode_types["negative"] == "porous"
+        and "Negative electrode capacity [A.h]" in model.variables
+        and "Positive electrode capacity [A.h]" in model.variables
+    )
+    base = list(model.summary_variables)
+    base += [f"Change in {name[:1].lower()}{name[1:]}" for name in base]
+    esoh = [name for name in table if name not in base and name != "Cycle number"]
+    if any(name not in table for name in base) or (calc_esoh and not esoh):
+        return None
+    # Built without __init__, which reads the solution's states; every value it would
+    # compute is already here.
+    summary = pybamm.SummaryVariables.__new__(pybamm.SummaryVariables)
+    summary.user_inputs = solution._inputs
+    summary.esoh_solver = esoh_solver
+    summary.calc_esoh = calc_esoh
+    summary._possible_variables = list(model.summary_variables)
+    summary._esoh_variables = esoh if calc_esoh else None
+    summary.first_state = summary.last_state = summary.cycles = None
+    summary.cycle_number = np.arange(1, len(table["Cycle number"]) + 1)
+    kept = base + esoh if calc_esoh else base
+    summary._variables = {name: list(table[name]) for name in kept}
+    return summary
+
+
+def summary_table(
+    frame: Any, model: Any, esoh_solver: Any = None
+) -> dict[str, list[float]] | None:
+    """pybamm's summary variables of a stored run, for storing beside its series.
+
+    Computed as :attr:`RemoteSolution.summary_variables` computes them from the
+    series, so a solution reading the stored table gets the same values.
+
+    Parameters
+    ----------
+    frame : DataFrame
+        The run's time series, as stored.
+    model : pybamm.BaseModel
+        The run's model, whose ``summary_variables`` are summarised.
+    esoh_solver : pybamm.lithium_ion.ElectrodeSOHSolver, optional
+        Solves each cycle's eSOH variables too. Defaults to None, leaving them out.
+
+    Returns
+    -------
+    dict[str, list[float]] or None
+        Each summary variable, its change and ``"Cycle number"``, one value per cycle,
+        or None when the series has no cycles or lacks a variable the summary reads.
+    """
+    from ._simulation_columns import ensure_time_series_capacity_columns
+
+    solution = RemoteSolution(None, "", model=model, esoh_solver=esoh_solver)
+    solution._complete = True
+    columns = _Columns(ensure_time_series_capacity_columns(frame))
+    solution._columns = columns
+    names = list(model.summary_variables)
+    if esoh_solver is not None:
+        names += [name for name in ESOH_INPUTS if name in model.variables]
+    if not names or any(
+        name not in columns and not _throughput_pair(name, columns) for name in names
+    ):
+        return None
+    try:
+        if not solution._every_cycle():
+            return None
+    except _Unsupported:
+        return None
+    summary = solution._cycle_summary()
+    table = {
+        name: np.asarray(summary[name], dtype=float).ravel().tolist()
+        for name in summary.all_variables
+    }
+    table["Cycle number"] = summary.cycle_number.astype(float).tolist()
+    return table
+
+
+def _download(
+    client: Any, simulation_id: str, read_stop: bool
+) -> tuple[Any, str | None]:
+    """A finished run's time series, and the solver failure it stopped at, if any.
+
+    Parameters
+    ----------
+    client : Any
+        Ionworks client that reads the run's time series and summary record.
+    simulation_id : str
+        Id of the finished simulation.
+    read_stop : bool
+        Whether to read the run's record, beside the time-series download, for a
+        solver failure it stopped at.
+
+    Returns
+    -------
+    tuple[Any, str | None]
+        The stored time series, and the solver's message, or None if the run did not
+        stop at a solver failure.
+    """
+    if not read_stop:
+        return client.simulation._time_series(simulation_id), None
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        solver_error = pool.submit(_read_solver_error, client, simulation_id)
+        frame = client.simulation._time_series(simulation_id)
+        return frame, solver_error.result()
+
+
+def _read_summary(
+    client: Any, simulation_id: str
+) -> tuple[dict[str, np.ndarray] | None, str | None]:
+    """A finished run's stored summary table, and the solver failure it stopped at."""
+    return (
+        client.simulation._summary_variables(simulation_id),
+        _read_solver_error(client, simulation_id),
+    )
+
+
+def _read_solver_error(client: Any, simulation_id: str) -> str | None:
+    """The solver failure a finished run stopped at, from its record's metrics."""
+    record = client.simulation.get(simulation_id, summary=True)
+    return (record.get("metrics") or {}).get(_SOLVER_ERROR)
 
 
 class _Unsupported(AttributeError, NotImplementedError):
@@ -840,7 +1619,7 @@ class _State:
 
 
 #: What pybamm's eSOH solve reads at the end of each cycle.
-_ESOH_INPUTS = (
+ESOH_INPUTS = (
     "Negative electrode capacity [A.h]",
     "Positive electrode capacity [A.h]",
     "Total lithium capacity in particles [A.h]",
@@ -853,12 +1632,18 @@ class _Columns:
     Columns that are not numbers (a step type, a label) stay unread until asked for.
     """
 
-    def __init__(self, frame: Any) -> None:
+    #: The solver failure the run stopped at, keeping what solved; None if none.
+    #: A class default, for pickles made before it.
+    solver_error: str | None = None
+
+    def __init__(self, frame: Any, solver_error: str | None = None) -> None:
+        self.solver_error = solver_error
         self._raw = {str(name): frame[name] for name in frame.columns}
         self._arrays: dict[str, np.ndarray] = {}
+        self._chained: dict[tuple[str, str, int], np.ndarray] = {}
         #: The rows a pybamm run has; None for all of them.
         self._keep: np.ndarray | None = None
-        names = (_STEP, _TIME, "Ambient temperature [degC]")
+        names = (_STEP, _TIME, AMBIENT_COLUMN)
         if all(name in self for name in names):
             self._keep = outside_ramps(*(self[name] for name in names))
             if self._keep is not None:
@@ -882,6 +1667,36 @@ class _Columns:
 
     def get(self, name: str) -> np.ndarray | None:
         return self[name] if name in self else None
+
+    def chained(self, discharge: str, charge: str, sign: int) -> np.ndarray:
+        """Per-step ``discharge + sign * charge``, continued across steps as pybamm's."""
+        # Pickles made before this cache have none.
+        cache = self.__dict__.setdefault("_chained", {})
+        key = (discharge, charge, sign)
+        if key not in cache:
+            values = self[discharge] + sign * self[charge]
+            steps = self.get(_STEP)
+            if steps is not None and len(values):
+                bounds = np.asarray(_bounds(steps))
+                # A step whose last row is missing adds nothing to later steps.
+                totals = np.nan_to_num(values[bounds[1:] - 1])
+                offsets = np.r_[0.0, np.cumsum(totals[:-1])]
+                values = values + np.repeat(offsets, np.diff(bounds))
+            cache[key] = values
+        return cache[key]
+
+
+def _throughput_pair(name: str, columns: _Columns) -> tuple[str, str] | None:
+    """The stored per-step columns ``name`` is built from, if it is a throughput.
+
+    A stored throughput is pybamm's own and is served as is, so this is ``None`` for
+    it, as for a throughput missing either column.
+    """
+    if not name.startswith("Throughput ") or name in columns:
+        return None
+    quantity = name.removeprefix("Throughput ")
+    discharge, charge = f"Discharge {quantity}", f"Charge {quantity}"
+    return (discharge, charge) if discharge in columns and charge in columns else None
 
 
 def _saved(number: int, count: int, save_at_cycles: int | list[int]) -> bool:
@@ -921,6 +1736,117 @@ def _skipped_mask(stored: np.ndarray, steps: list[slice]) -> np.ndarray:
 def _bounds(ids: np.ndarray) -> list[int]:
     """Return the rows where ``ids`` changes, bracketed by 0 and its length."""
     return [0, *(np.flatnonzero(np.diff(ids)) + 1).tolist(), len(ids)]
+
+
+def _sample_rows(steps: list[slice], rows: np.ndarray, count: int) -> np.ndarray:
+    """About ``count`` of ``rows``: every step's first and last, and a spread between."""
+    ends = [row for step in steps for row in (step.start, step.stop - 1)]
+    spread = rows[np.linspace(0, len(rows) - 1, max(count - len(ends), 0)).astype(int)]
+    return np.union1d(ends, spread)
+
+
+def _chunks(times: np.ndarray, size: int, rows: np.ndarray) -> list[np.ndarray]:
+    """Split ``rows`` into runs of at most ``size``, never between two equal times.
+
+    Raises
+    ------
+    ValueError
+        If the copies of one time where steps meet are more than ``size``.
+    """
+    splits = np.append(
+        np.flatnonzero(np.diff(times) > _tolerance(times)) + 1, len(rows)
+    )
+    chunks, start = [], 0
+    while start < len(rows):
+        last = np.searchsorted(splits, start + size, side="right") - 1
+        stop = splits[last] if last >= 0 else 0
+        if stop <= start:
+            raise ValueError(
+                "reading both sides of a step boundary takes "
+                f"{splits[np.searchsorted(splits, start, side='right')] - start} "
+                f"times at once, more than the {size} one request carries for it"
+            )
+        chunks.append(rows[start:stop])
+        start = int(stop)
+    return chunks
+
+
+def _decode(payload: dict[str, Any]) -> np.ndarray:
+    raw = np.frombuffer(base64.b64decode(payload["values"]), dtype="<f8")
+    return raw.reshape(payload["shape"])
+
+
+def _interp_time(t: np.ndarray, at: np.ndarray, values: np.ndarray) -> np.ndarray:
+    """``values`` (time last) at times ``at``, interpolated linearly to ``t``."""
+    if values.ndim == 1:
+        return np.interp(t, at, values)
+    flat = values.reshape(-1, values.shape[-1])
+    out = np.stack([np.interp(t, at, row) for row in flat])
+    return out.reshape(*values.shape[:-1], len(t))
+
+
+def _tolerance(times: np.ndarray) -> float:
+    return 1e-9 * max(1.0, abs(float(times[-1])))
+
+
+def _interp_axis(
+    points: np.ndarray,
+    values: np.ndarray,
+    query: np.ndarray,
+    *,
+    axis: int,
+    fill_value: float,
+) -> np.ndarray:
+    """Interpolate ``values`` linearly along ``axis`` from ``points`` to ``query``.
+
+    ``points`` must be non-decreasing. A repeated point (a step boundary, where a
+    solution holds the values on both sides) is taken from its later side. Queries
+    outside ``points`` are ``fill_value``, beyond a float-rounding tolerance.
+    """
+    axis = axis % values.ndim
+    if len(points) == 1:
+        out = np.repeat(np.take(values, [0], axis=axis), len(query), axis=axis)
+    else:
+        lower = np.clip(np.searchsorted(points, query, side="right") - 1, 0, None)
+        lower = np.minimum(lower, len(points) - 2)
+        upper = lower + 1
+        span = points[upper] - points[lower]
+        weight = np.divide(
+            query - points[lower],
+            span,
+            out=np.ones_like(query, dtype=float),
+            where=span > 0,
+        )
+        shape = [1] * values.ndim
+        shape[axis] = -1
+        weight = weight.reshape(shape)
+        low = np.take(values, lower, axis=axis)
+        high = np.take(values, upper, axis=axis)
+        out = low + weight * (high - low)
+    tolerance = _tolerance(points)
+    outside = (query < points[0] - tolerance) | (query > points[-1] + tolerance)
+    if outside.any():
+        index = [slice(None)] * values.ndim
+        index[axis] = outside
+        out[tuple(index)] = fill_value
+    return out
+
+
+def _extend(points: np.ndarray, values: np.ndarray, axis: int) -> tuple:
+    """Add a linearly extrapolated point past each end of ``axis``, as pybamm does.
+
+    pybamm interpolates a spatial variable between ghost points one cell beyond the
+    mesh, so a query at the mesh edges, between the outermost node and the boundary,
+    is extrapolated rather than filled.
+    """
+    if len(points) < 2:
+        return points, values
+    first = 2 * np.take(values, [0], axis=axis) - np.take(values, [1], axis=axis)
+    last = 2 * np.take(values, [-1], axis=axis) - np.take(values, [-2], axis=axis)
+    extended_points = np.concatenate(
+        [[2 * points[0] - points[1]], points, [2 * points[-1] - points[-2]]]
+    )
+    return extended_points, np.concatenate([first, values, last], axis=axis)
 
 
 def _as_float_array(values: list[Any]) -> np.ndarray:

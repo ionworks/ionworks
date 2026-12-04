@@ -712,10 +712,10 @@ class CellMeasurement(ResourceLinks):
     #: ISO-formatted time the test started. Nullable, but required when
     #: ``channel_id`` is set (it defines when the channel became occupied).
     start_time: str | None = None
-    #: ISO-formatted time the test finished. Nullable — a null ``end_time``
-    #: means the test is still running (e.g. in the lab equipment view). Set it
-    #: once the measurement is complete. Must not precede ``start_time``.
+    #: When the run ended (its test's completion); None while it may be running.
     end_time: str | None = None
+    #: Where the data stops: ``start_time`` plus the recorded span.
+    data_end_at: str | None = None
     #: ISO forecast finish time for a still-running test, if an estimate has
     #: been computed. Nullable. Distinct from ``end_time`` (the actual
     #: finish); informational only.

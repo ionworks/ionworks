@@ -99,9 +99,9 @@ _MATERIALS = {
         "name": "LFP - Verbrugge 2017",
         "description": "Thermodynamic parameters for LixFePO4 from Mark Verbrugge et al 2017 J.Electrochem.Soc. 164 E3243",
         "parameter values": {
-            "Negative electrode host site standard potential [V]": [3.42977, 3.42977],
-            "Negative electrode host site occupancy fraction": [0.82584, 0.17416],
-            "Negative electrode host site ideality factor": [0.06098, 0.35868],
+            "Positive electrode host site standard potential [V]": [3.42977, 3.42977],
+            "Positive electrode host site occupancy fraction": [0.82584, 0.17416],
+            "Positive electrode host site ideality factor": [0.06098, 0.35868],
         },
     },
     "Manganese oxide - Verbrugge 2017": {

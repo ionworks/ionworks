@@ -4,19 +4,29 @@ Use it in place of pybamm::
 
     import ionworks.pybamm as pybamm
 
-Everything except :class:`Simulation` and :class:`BatchStudy` (and :func:`configure`)
-is pybamm itself.
+Everything except :class:`Simulation`, :class:`BatchStudy`, :class:`QuickPlot` and
+:func:`dynamic_plot` (and :func:`configure` and :class:`RemoteSolverError`) is pybamm
+itself; those take solutions run on Ionworks too.
 """
 
 from typing import Any
 
 import pybamm as _pybamm
 
+from ..api._pybamm_errors import RemoteSolverError
 from ._batch_study import BatchStudy
 from ._config import configure
+from ._plot import QuickPlot, dynamic_plot
 from ._simulation import Simulation
 
-__all__ = ["BatchStudy", "Simulation", "configure"]
+__all__ = [
+    "BatchStudy",
+    "QuickPlot",
+    "RemoteSolverError",
+    "Simulation",
+    "configure",
+    "dynamic_plot",
+]
 
 
 def __getattr__(name: str) -> Any:

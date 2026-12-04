@@ -12,6 +12,44 @@ Release notes for the packages `ionworks` replaces are kept in the docs:
 
 <!-- New release sections are prepended below by the release-packages skill. -->
 
+## [0.7.0] - 2026-12-03
+
+### Breaking changes
+- `ionworks.pybamm` runs store their output variables, not solver states, by default; list others in the solver's `output_variables` or call `configure(outputs_only=False)` (#3001)
+- `RemoteSolution.plot` and `BatchStudy.plot` take pybamm's `show_plot` instead of `show` (#3006)
+- `LFP - Verbrugge 2017` library parameters, and its seeded "MSMR parameters" dataset columns, are keyed `Positive electrode host site …` instead of `Negative …`; values unchanged. Old names raise `KeyError` (library) or `ValueError` (`material_property_dataset.to_prior`) (#2859)
+
+### Added
+- `ionworks.pybamm.configure(study=...)` files later remote runs in a study, by name or id; `client.simulation.submit` and `submit_batch` take `study_id` (#3012)
+- `RemoteSolution.cancel()` stops a remote run and returns False if it had already finished (#3013)
+- `ionworks.pybamm` runs custom 3D models, carrying their geometry, meshes and voltage cut-offs (#2952)
+- `ionworks.pybamm` runs a model whose events were set to `[]` (#3017)
+- `ionworks.pybamm` runs plain solves of an unedited `pybamm.equivalent_circuit.Thevenin` model (#3018)
+- `Simulation.plot` plots a remote solution (#3006)
+- `plot_voltage_components` works on a remote simulation or solution (#3040)
+- `RemoteSolution` reads spatial variables such as electrolyte and particle concentrations, with pybamm's `entries` axis order and `t=`, `x=`, `r=` interpolation (#3035)
+- `ionworks.pybamm.QuickPlot` and `dynamic_plot` take remote solutions; `client.simulation.spatial_variable` reads a variable on a 1D or 2D mesh at given times (#3035)
+- `cell_measurement.complete` and `reopen` mark a run finished or open again; measurements have a read-only `data_end_at` (#2830)
+
+### Changed
+- `solve` prints each run's link, `repr(sol)` shows it, and a timed-out read says the run keeps going; `configure(verbose=False)` stops the printing (#3006)
+- Lead-acid and sodium-ion models, edited ECMs and ECMs with an experiment raise `NotImplementedError` before submitting (#3018)
+- Custom steps, resistance steps, `skip_ok=False` and remote `Simulation.step` raise `NotImplementedError` before submitting (#3040)
+- Model stop events other than voltage cut-offs raise a `UserWarning`, since remote runs drop them (#3040)
+- `sim.set_initial_state(...)` before `solve()` starts the remote run from those values, as in pybamm (#3040)
+- Runs on one channel may overlap; a later run completes the earlier one, and a completed run still accepts `extend` (#2830)
+- `sim.plot()`, `sol.plot()` and `BatchStudy.plot()` on remote solutions return pybamm's `QuickPlot`, with its time slider and spatial profiles; `create_gif` works on them (#3035)
+- `RemoteSolution.summary_variables` reads the run's stored per-cycle table instead of its whole time series, and a linked batch fetches every finished run's at once (#3059)
+- Requires `pybamm>=26.11.0.1` (#2952)
+
+### Fixed
+- A remote solver failure raises `ionworks.pybamm.RemoteSolverError`, a subclass of both `IonworksError` and `pybamm.SolverError` (#3016)
+- `Discharge energy [W.h]` and the throughput variables are run-long, matching pybamm, instead of per-step (#2929)
+- Step temperatures in an experiment no longer add extra steps to a remote run (#3015)
+- A `BatchStudy` over several models with a new experiment no longer fails with a 409, and a failed group keeps the other groups' runs (#3014)
+- A solver failure partway through a remote experiment keeps the steps solved before it and warns on first read, as pybamm does, instead of failing the run (#3058)
+- `MSMR`, `BasicDFN`, `BasicDFN2D`, `BasicSPM`, `BasicDFNComposite` and `SplitOCVR` run instead of crashing before upload; `Basic3DThermalSPM` raises `NotImplementedError` (#3056)
+
 ## [0.6.0] - 2026-12-02
 
 ### Added

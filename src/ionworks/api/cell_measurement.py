@@ -101,9 +101,9 @@ def _build_measurement_payload(
     start_time : str | None, optional
         ISO-formatted start time.
     end_time : str | None, optional
-        ISO-formatted end time. Set this once the test is complete; leave it
-        None while the test is still running. A measurement with no ``end_time``
-        is treated as "still on test" (e.g. in the lab equipment view).
+        ISO-formatted time an already-finished run ended, for an upload after
+        the fact: the run is created complete. Leave it None for a run still
+        going, and call :meth:`CellMeasurementClient.complete` when it ends.
     test_setup : dict[str, Any] | None, optional
         Test setup metadata.
     tags : Iterable[str] | None, optional
@@ -829,9 +829,7 @@ class CellMeasurementClient:
             The ID of the cell measurement to update.
         data : dict[str, Any]
             Dictionary containing the fields to update. This is the path for
-            attaching/detaching a ``channel_id`` (pass ``None`` to detach), for
-            setting ``end_time`` to mark a run complete, and for attaching a
-            ``protocol_id`` once the protocol a run executed is known (it must
+            attaching a ``protocol_id`` once the protocol a run executed is known (it must
             belong to the measurement's own project). Passing ``tags``
             replaces the measurement's tags; use :meth:`add_tags` /
             :meth:`remove_tags` to change some without restating the rest.
@@ -841,18 +839,57 @@ class CellMeasurementClient:
         CellMeasurement
             The updated cell measurement.
 
-        Raises
-        ------
-        IonworksError
-            When attaching a ``channel_id`` breaks a channel rule:
-            ``BAD_REQUEST`` (400) for a cross-project channel, a
-            non-time_series measurement, or a missing ``start_time``;
-            ``CONFLICT`` (409) for an out-of-commission channel or a time
-            span overlapping another run already on that channel.
+        Setting ``end_time`` on a time series marks its run complete at that
+        time (null reopens it); prefer :meth:`complete`. Setting ``channel_id``
+        moves its run to that channel (null takes it off), to fix a run on the
+        wrong channel.
         """
         endpoint = f"/cell_measurements/{measurement_id}"
         response_data = self.client.patch(endpoint, data)
         return CellMeasurement(**response_data)
+
+    def complete(self, measurement_id: str, at: str | None = None) -> dict[str, Any]:
+        """Mark the run a measurement belongs to complete, freeing its channel.
+
+        Whether a run is over belongs to its run (its raw-data test), and a
+        measurement reads it back as ``end_time``; where its data stops is
+        ``data_end_at``. Data arriving afterwards is still accepted. A run
+        already complete is left as it is.
+
+        Parameters
+        ----------
+        measurement_id : str
+            The measurement.
+        at : str, optional
+            When the run ended (ISO 8601, timezone-aware). Defaults to now.
+
+        Returns
+        -------
+        dict[str, Any]
+            The run afterwards, with ``completed_at`` and ``completed_reason``.
+        """
+        payload = {"completed_at": at} if at is not None else {}
+        return self.client.post(
+            f"/cell_measurements/{measurement_id}/complete", payload
+        )
+
+    def reopen(self, measurement_id: str) -> dict[str, Any]:
+        """Clear the completion of the run a measurement belongs to.
+
+        A run that a later run on its channel followed comes back completed for
+        that reason (``next_test_on_channel``).
+
+        Parameters
+        ----------
+        measurement_id : str
+            The measurement.
+
+        Returns
+        -------
+        dict[str, Any]
+            The run afterwards.
+        """
+        return self.client.post(f"/cell_measurements/{measurement_id}/reopen", {})
 
     def delete(self, measurement_id: str) -> None:
         """Delete a cell measurement by measurement ID only."""
@@ -1240,9 +1277,10 @@ class CellMeasurementClient:
               magnitude). It is a client-side validation hint only and is not
               persisted. May also carry ``channel_id`` (the physical lab channel
               the test ran on) and ``start_time``. If ``channel_id`` is set, this
-              measurement is a channel-linked run, which requires ``start_time``
-              and forbids overlapping another run on the same channel — see the
-              Raises note below and the ``manage-equipment`` skill.
+              measurement is a channel-linked run, which requires ``start_time``;
+              runs may overlap, and a later one on the channel completes the
+              earlier — see the Raises note below and the ``manage-equipment``
+              skill.
               May also carry ``tags`` (a list of free-form labels, normalised as
               in :meth:`create_properties`).
             - time_series: pandas DataFrame or dict with time series data
@@ -1307,8 +1345,7 @@ class CellMeasurementClient:
             ``BAD_REQUEST`` (HTTP 400) if the channel is in another project,
             the measurement is not ``time_series``, or ``start_time`` is
             missing; ``CONFLICT`` (HTTP 409) if the channel is out of
-            commission or the run's time span overlaps another measurement
-            already on that channel.
+            commission.
         """
         measurement_info = measurement_detail["measurement"]
         name = measurement_info["name"]
@@ -1373,7 +1410,7 @@ class CellMeasurementClient:
         time_series: Any,
         wait_for_processing: bool = True,
     ) -> CellMeasurementBundleResponse:
-        """Append a delta time series to an unfinished measurement.
+        """Append a delta time series to a time_series measurement.
 
         Uploads the delta parquet via signed URL, then confirms so the server
         stitches it on and recomputes steps. Client-side checks are lighter
@@ -1388,7 +1425,8 @@ class CellMeasurementClient:
         Parameters
         ----------
         measurement_id : str
-            ID of the unfinished time_series measurement to extend.
+            ID of the time_series measurement to extend. A completed run still
+            accepts data and stays complete; ``data_end_at`` follows the data.
         time_series : Any
             Delta rows as a pandas/polars DataFrame or dict. Must include
             ``Time [s]`` and ``Step count``, be non-empty, and have

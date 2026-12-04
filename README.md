@@ -21,6 +21,7 @@ client = iw.api.Client()  # the saved login, or IONWORKS_API_KEY
 | `ionworks.data` | Reading, transforming and loading battery cycling data |
 | `ionworks.pybamm` | PyBaMM, with `Simulation.solve` running on Ionworks compute |
 | `ionworks.util` | Shared utilities |
+| `ionworks.pybamm` | PyBaMM, with `Simulation.solve` running on Ionworks (beta) |
 
 Each subpackage loads on first use, so `import ionworks` on its own is light.
 
@@ -53,6 +54,21 @@ saved login.
 
 The client does not load `.env` files itself. Call `dotenv.load_dotenv()` before
 creating the client if your variables live in one.
+
+## Running PyBaMM on Ionworks
+
+Change one import, and each `solve` runs on Ionworks and is saved to your project:
+
+```python
+import ionworks.pybamm as pybamm
+
+sim = pybamm.Simulation(pybamm.lithium_ion.SPM())
+sol = sim.solve([0, 3600], initial_soc=1)  # prints the run's link
+sim.plot()
+```
+
+See the [`ionworks.pybamm` guide](https://packages.docs.ionworks.com/ionworks/pybamm/)
+for what runs remotely, long runs and sweeps.
 
 ## Documentation
 

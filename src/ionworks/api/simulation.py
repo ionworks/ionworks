@@ -12,9 +12,11 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+import io
 import time
 from typing import Annotated, Any, Literal, cast
 
+import polars as pl
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -31,7 +33,7 @@ from ._simulation_columns import (
     ensure_time_series_capacity_columns,
 )
 from ._simulation_settings import normalize_simulation_settings
-from .errors import _job_failed_error
+from .errors import IonworksError, _job_failed_error
 from .job import JobResponse
 from .models import PaginatedList, _build_endpoint, _parse_list_response
 from .pybamm_solution import RemoteSolution
@@ -83,6 +85,13 @@ _RESULT_FIELDS = ("storage_folder", "storage_prefix", "simulation_data")
 def _has_results(record: dict[str, Any]) -> bool:
     """Whether a simulation record points at stored results."""
     return any(record.get(field) for field in _RESULT_FIELDS)
+
+
+def _ending(job: JobResponse) -> str:
+    """How a failed or canceled job ended, to follow its simulation's id."""
+    if job.status == "canceled" and not job.error:
+        return "was canceled"
+    return f"{job.status}: {job.error or 'unknown error'}"
 
 
 def _normalize_parameterized_model(parameterized_model: Any) -> Any:
@@ -405,6 +414,15 @@ class ProtocolSimulationBatchRequest(_StrictModel):
             "long runs, but a variable not kept cannot be read afterwards."
         ),
     )
+    keep_partial_on_solver_error: bool | None = Field(
+        default=None,
+        description=(
+            "When a step's solver fails after an earlier step has solved, keep the "
+            "steps that solved and complete the run, with the error in its "
+            "'Solver error' metric, as pybamm's experiment solve does, instead of "
+            "failing it. A failure in the first step still fails the run."
+        ),
+    )
     simulation_settings: dict[str, Any] | None = Field(
         default=None,
         description=(
@@ -580,17 +598,18 @@ def _describe_config_errors(error: ValidationError, prefix: tuple = ()) -> str:
 
 def _parse_parameters(
     experiment_parameters: dict[str, Any],
-    conditions: list[SimulationCondition] | None,
+    conditions: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """Experiment parameters to parse an inline protocol into a template with.
 
     Parsing only adds the initial temperature/SOC ``input[...]`` references for
-    keys it is given, so a key set only inside conditions must reach it too, or
-    those runs silently start from the protocol's own initial state.
+    keys it is given, so a key set only inside conditions (each condition's
+    ``experiment_parameters``) must reach it too, or those runs silently start from
+    the protocol's own initial state.
     """
     merged: dict[str, Any] = {}
-    for condition in conditions or []:
-        for name, value in condition.experiment_parameters.items():
+    for condition in conditions:
+        for name, value in condition.items():
             merged.setdefault(name, value)
     return {**merged, **experiment_parameters}
 
@@ -806,17 +825,17 @@ class SimulationClient:
                 ProtocolExperimentConfig, validated_config.protocol_experiment
             )
             project_id = resolve_project_id(self.client, validated_config.project_id)
-            parse_response = self.client.post(
-                "/protocols/parse-to-template",
-                json_payload={
-                    "protocol_experiment": protocol_experiment.model_dump(),
-                    "experiment_parameters": _parse_parameters(
-                        experiment_parameters, validated_config.conditions
-                    ),
-                    "project_id": project_id,
-                },
+            template_id = self._parse_to_template(
+                protocol_experiment.model_dump(),
+                _parse_parameters(
+                    experiment_parameters,
+                    [
+                        c.experiment_parameters
+                        for c in validated_config.conditions or []
+                    ],
+                ),
+                cast(str, project_id),
             )
-            template_id = parse_response["template_id"]
 
         # Step 2: run the batch against the resolved template
         batch_payload: dict[str, Any] = {
@@ -849,6 +868,9 @@ class SimulationClient:
             "study_id": validated_config.study_id,
             "extra_variables": validated_config.extra_variables,
             "outputs_only": validated_config.outputs_only,
+            "keep_partial_on_solver_error": (
+                validated_config.keep_partial_on_solver_error
+            ),
             "simulation_settings": validated_config.simulation_settings,
             "operating_limit": _operating_limit_payload(
                 validated_config.operating_limit
@@ -873,6 +895,29 @@ class SimulationClient:
             SimulationResponse(**{**item, "protocol_id": template_id})
             for item in response_data
         ]
+
+    def _parse_to_template(
+        self,
+        protocol_experiment: dict[str, Any],
+        experiment_parameters: dict[str, Any],
+        project_id: str,
+    ) -> str:
+        """Save an inline protocol to ``project_id``, or find it there; return its id.
+
+        Identical content returns the protocol already saved. Two requests creating
+        one new protocol at once race for its name, and the loser gets a 409, so a
+        caller submitting several batches with one new protocol resolves it here
+        first and sends its id as ``protocol_id``.
+        """
+        response = self.client.post(
+            "/protocols/parse-to-template",
+            json_payload={
+                "protocol_experiment": protocol_experiment,
+                "experiment_parameters": experiment_parameters,
+                "project_id": project_id,
+            },
+        )
+        return response["template_id"]
 
     def list(
         self,
@@ -1042,7 +1087,9 @@ class SimulationClient:
         direction: str | None = None,
         t_interp: Any = None,
         project_id: str | None = None,
+        study_id: str | None = None,
         force_rerun: bool = False,
+        outputs_only: bool = True,
         timeout: float = 600,
         poll_interval: float = 2,
     ) -> RemoteSolution:
@@ -1097,9 +1144,20 @@ class SimulationClient:
             them.
         project_id : str, optional
             Project to run in. Defaults to the client's project.
+        study_id : str, optional
+            Study in the project to add the run to. A run that reuses an identical
+            earlier one adds that run, which stays in any study it was already in.
         force_rerun : bool, optional
             Solve again even if an identical run exists in the project, restarting
             it under the same id; its earlier result is replaced. Defaults to False.
+        outputs_only : bool, optional
+            Store only the run's outputs instead of the solver's states, which are
+            far bigger: voltage, current, power, temperature, the capacity, energy
+            and step columns, the solver's and the simulation's
+            ``output_variables``, and, with an experiment, what
+            ``summary_variables`` reads. Reading any other variable raises
+            ``KeyError``, as with pybamm's solver ``output_variables``. Defaults to
+            True.
         timeout : float, optional
             Seconds the solution waits for the run, or for a variable's evaluation.
             Defaults to 600.
@@ -1147,7 +1205,9 @@ class SimulationClient:
             direction=direction,
             t_interp=t_interp,
             project_id=project_id,
+            study_id=study_id,
             force_rerun=force_rerun,
+            outputs_only=outputs_only,
             timeout=timeout,
             poll_interval=poll_interval,
         )
@@ -1165,7 +1225,9 @@ class SimulationClient:
         direction: str | None = None,
         t_interp: Any = None,
         project_id: str | None = None,
+        study_id: str | None = None,
         force_rerun: bool = False,
+        outputs_only: bool = True,
         timeout: float = 600,
         poll_interval: float = 2,
     ) -> list[RemoteSolution]:
@@ -1174,8 +1236,7 @@ class SimulationClient:
         Runs differing only in ``inputs`` share one request, a condition each;
         others get a request each. An input that sets the current changes the
         protocol, so sweep rates with one ``pybamm.Experiment`` each. Every run is
-        validated before any is submitted. Put the variables you will read in each
-        simulation's ``output_variables``, so runs store them up front.
+        validated before any is submitted.
 
         Parameters
         ----------
@@ -1201,7 +1262,11 @@ class SimulationClient:
             As in :meth:`submit`, for every run.
         project_id : str, optional
             Project to run in. Defaults to the client's project.
+        study_id : str, optional
+            As in :meth:`submit`, for every run.
         force_rerun : bool, optional
+            As in :meth:`submit`, for every run.
+        outputs_only : bool, optional
             As in :meth:`submit`, for every run.
         timeout : float, optional
             Seconds each solution waits for its run. Defaults to 600.
@@ -1222,6 +1287,10 @@ class SimulationClient:
         NotImplementedError
             If any run uses something the server cannot run as described; nothing
             is submitted then.
+        IonworksError
+            If a batch request fails. Runs already submitted still run and are
+            billed, so the error carries them as ``solutions`` (one per simulation,
+            None where it was not submitted) and ``simulation_ids``.
 
         Examples
         --------
@@ -1265,7 +1334,9 @@ class SimulationClient:
                 for simulation, run_inputs in zip(simulations, per_run, strict=True)
             ],
             project_id=project_id,
+            study_id=study_id,
             force_rerun=force_rerun,
+            outputs_only=outputs_only,
             timeout=timeout,
             poll_interval=poll_interval,
         )
@@ -1391,6 +1462,44 @@ class SimulationClient:
         )
         return ensure_steps_delta_columns(parquet_to_dataframe(raw))
 
+    def spatial_variable(
+        self, simulation_id: str, variable: str, times: list[float]
+    ) -> dict[str, Any]:
+        """Evaluate a variable on a 1D or 2D mesh at ``times``, on its own mesh points.
+
+        Most callers read spatial variables from a :class:`RemoteSolution` instead.
+
+        Parameters
+        ----------
+        simulation_id : str
+            The UUID of a completed simulation.
+        variable : str
+            PyBaMM variable name with one or two spatial dimensions, e.g.
+            ``"Electrolyte concentration [mol.m-3]"``.
+        times : list of float
+            Times in the run's ``Time [s]``, at most 20,000. A step's start given twice
+            is read on both sides: the first copy from the step ending there.
+
+        Returns
+        -------
+        dict
+            ``axes`` (each with ``name``, ``domain``, the ``points`` the values sit on
+            and the mesh ``edges``, in metres), ``domains``, ``internal_boundaries``,
+            ``times``, and ``values``: base64 little-endian float64 entries of shape
+            ``shape``, spatial axes in pybamm's order then time.
+
+        Raises
+        ------
+        IonworksError
+            400 if the variable is unknown, a scalar, not on a 1D or 2D finite-volume
+            mesh, or too large for that many times; 404 if the run stored no states.
+        """
+        return self.client.post(
+            f"/simulations/{simulation_id}/spatial-variable",
+            {"variable": variable, "times": list(times)},
+            read_only=True,
+        )
+
     def _time_series(self, simulation_id: str) -> DataFrame:
         """The ``time_series`` frame of :meth:`get_result`, downloaded alone.
 
@@ -1412,6 +1521,39 @@ class SimulationClient:
             "GET", f"/simulations/{simulation_id}/time_series/download"
         )
         return ensure_time_series_capacity_columns(parquet_to_dataframe(raw))
+
+    def _summary_variables(self, simulation_id: str) -> dict[str, Any] | None:
+        """The pybamm summary variables stored with a completed run, one per cycle.
+
+        A ``RemoteSolution`` reads its ``summary_variables`` from them instead of
+        downloading the whole time series.
+
+        Parameters
+        ----------
+        simulation_id : str
+            The UUID of a completed simulation.
+
+        Returns
+        -------
+        dict[str, numpy.ndarray] or None
+            Each stored summary variable by name, or None for a run stored without
+            them (or a server that does not store them).
+
+        Raises
+        ------
+        IonworksError
+            If the request fails for any reason other than there being no summary.
+        """
+        try:
+            raw = self.client.request_raw(
+                "GET", f"/simulations/{simulation_id}/summary_variables"
+            )
+        except IonworksError as error:
+            if error.status_code == 404:
+                return None
+            raise
+        frame = pl.read_parquet(io.BytesIO(raw))
+        return {name: frame[name].to_numpy() for name in frame.columns}
 
     def _read_outcome(
         self, sim_id: str, status: str | None = None
@@ -1454,7 +1596,8 @@ class SimulationClient:
         if job_id:
             job = self.client.job.get(job_id)
             if job.is_failed:
-                return job
+                # The run's page, for the error that reports its failure.
+                return job.model_copy(update={"simulation_url": record.get("url")})
         return None
 
     def _poll_simulations(
@@ -1530,8 +1673,7 @@ class SimulationClient:
                 if isinstance(outcome, JobResponse):
                     failed[sim_id] = outcome
                     if verbose:
-                        error = outcome.error or "unknown error"
-                        print(f"  Simulation {sim_id} {outcome.status}: {error}")
+                        print(f"  Simulation {sim_id} {_ending(outcome)}")
                 elif outcome is not None:
                     completed[sim_id] = outcome
 
@@ -1604,8 +1746,8 @@ class SimulationClient:
         IonworksError
             If a simulation fails and *raise_on_failure* is True. Its
             ``error_code`` is ``"JOB_FAILED"``, and ``data["detail"]`` holds the
-            failed simulation's ``status``, ``simulation_id``, ``job_error_code``
-            and ``job_error``. For a batch, those describe the first failed
+            failed simulation's ``status``, ``simulation_id``, ``job_error_code``,
+            ``job_error`` and ``url`` (its page in the web app, or None). For a batch, those describe the first failed
             simulation in the order the IDs were given, and
             ``data["detail"]["failures"]`` maps every failed simulation ID to
             its ``status``, ``job_error_code`` and ``job_error``.
@@ -1621,13 +1763,13 @@ class SimulationClient:
             sid = simulation_ids[0]
             if sid in failed and raise_on_failure:
                 job = failed[sid]
-                error = job.error or "unknown error"
                 raise _job_failed_error(
-                    f"Simulation {sid} {job.status}: {error}",
+                    f"Simulation {sid} {_ending(job)}",
                     job_error_code=job.error_code,
                     job_error=job.error,
                     status=job.status,
                     simulation_id=sid,
+                    url=getattr(job, "simulation_url", None),
                 )
             if sid not in completed:
                 if sid in failed:
@@ -1641,8 +1783,7 @@ class SimulationClient:
             if raise_on_failure:
                 failure_msgs = []
                 for sid, job in failed.items():
-                    error = job.error or "unknown error"
-                    failure_msgs.append(f"  {sid}: {job.status}: {error}")
+                    failure_msgs.append(f"  {sid}: {_ending(job)}")
                 msg = f"{len(failed)} simulation(s) failed:\n" + "\n".join(failure_msgs)
                 # ``failed`` is in the order the polls saw each failure; the top
                 # level follows the order the caller gave the IDs instead.
@@ -1654,6 +1795,7 @@ class SimulationClient:
                     job_error=first.error,
                     status=first.status,
                     simulation_id=first_sid,
+                    url=getattr(first, "simulation_url", None),
                     failures={
                         sid: {
                             "status": job.status,
