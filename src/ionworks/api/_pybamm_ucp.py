@@ -1,14 +1,12 @@
-"""Express a pybamm run with a time-varying profile as a UCP protocol.
+"""Express a pybamm run as a UCP protocol.
 
-PyBaMM experiment text cannot carry a profile, so a run with one is sent as a UCP
-protocol instead: each profile becomes a ``DriveCycle`` step whose data travels
-inline under ``drive_cycles``, and every other step is converted as the server's
-PyBaMM-text parser converts it. Runs without a profile keep the text form.
+Each profile becomes a ``DriveCycle`` step whose data travels inline under
+``drive_cycles``, and every other step the UCP step it describes. The protocol keeps
+the model's own events, as pybamm does.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 import hashlib
 import json
 from numbers import Number
@@ -46,15 +44,18 @@ def cycle_runs(items: list[Any], cycle_lengths: Any) -> list[tuple[list[Any], in
         ``(cycle, count)`` per run, so a repeated cycle is sent once.
     """
     runs: list[tuple[list[Any], int]] = []
-    start = 0
-    for length in cycle_lengths:
-        cycle = items[start : start + length]
-        start += length
+    for cycle in _split_cycles(items, cycle_lengths):
         if runs and runs[-1][0] == cycle:
             runs[-1] = (cycle, runs[-1][1] + 1)
         else:
             runs.append((cycle, 1))
     return runs
+
+
+def _split_cycles(items: list[Any], cycle_lengths: Any) -> list[list[Any]]:
+    """``items``, one entry per experiment step, split into the experiment's cycles."""
+    starts = np.cumsum([0, *cycle_lengths])
+    return [items[a:b] for a, b in zip(starts[:-1], starts[1:], strict=True)]
 
 
 def check_termination(experiment: pybamm.Experiment) -> None:
@@ -103,9 +104,9 @@ def check_steps(experiment: pybamm.Experiment) -> None:
     Raises
     ------
     NotImplementedError
-        If a step is not a current, C-rate, power, voltage or rest step (a custom or
-        resistance step), ends on anything but voltage, current or C-rate (a custom
-        termination), or sets ``skip_ok=False``, which pybamm turns into an error
+        If a step is not a current, C-rate, power, voltage, rest or custom step (a
+        resistance step), ends on anything but voltage, current, C-rate or a custom
+        termination, or sets ``skip_ok=False``, which pybamm turns into an error
         where Ionworks would skip the step.
     """
     import pybamm
@@ -116,23 +117,28 @@ def check_steps(experiment: pybamm.Experiment) -> None:
         pybamm.step.CRate,
         pybamm.step.Voltage,
         pybamm.step.Power,
+        pybamm.step.CustomStepExplicit,
+        pybamm.step.CustomStepImplicit,
     )
     terminations = (
         pybamm.step.VoltageTermination,
         pybamm.step.CurrentTermination,
         pybamm.step.CRateTermination,
+        pybamm.step.CustomTermination,
     )
     for step in experiment.steps:
         if not isinstance(step, steps):
             raise NotImplementedError(
                 f"Ionworks cannot run {type(step).__name__} steps yet; got {step!r}. "
-                f"Use current, C-rate, power, voltage or rest steps, {_RUN_LOCALLY}."
+                f"Use current, C-rate, power, voltage, rest or custom steps, "
+                f"{_RUN_LOCALLY}."
             )
         for term in step.termination:
             if not isinstance(term, terminations):
                 raise NotImplementedError(
                     f"Ionworks cannot end a step on {type(term).__name__} yet; step "
-                    f"{step!r} has {term!r}. End it on voltage, current or C-rate, "
+                    f"{step!r} has {term!r}. End it on voltage, current, C-rate or a "
+                    "custom termination, "
                     f"{_RUN_LOCALLY}."
                 )
         if not step.skip_ok:
@@ -143,51 +149,108 @@ def check_steps(experiment: pybamm.Experiment) -> None:
             )
 
 
-def needs_protocol(experiment: pybamm.Experiment, ambient: float) -> bool:
-    """Whether an experiment has anything experiment text cannot carry.
+def _end_variable(term: Any) -> str | None:
+    """The UCP variable a voltage, current or C-rate termination ends on."""
+    import pybamm
+
+    for kind, variable in (
+        (pybamm.step.VoltageTermination, "Voltage"),
+        (pybamm.step.CurrentTermination, "Current"),
+        (pybamm.step.CRateTermination, "C-rate"),
+    ):
+        if isinstance(term, kind):
+            return variable
+    return None
+
+
+def step_ends(experiment: pybamm.Experiment) -> list[list[dict[str, str]]]:
+    """pybamm's event name for each step's terminations, cycle by cycle.
+
+    Each is keyed as the server records the end a step reached: by its variable and
+    operator (``"Voltage <"`` for ``"Voltage < 2.5"``), or a custom termination by
+    its name.
 
     Parameters
     ----------
     experiment : pybamm.Experiment
         The experiment.
-    ambient : float
-        The ambient temperature between steps, in °C.
 
     Returns
     -------
-    bool
-        True for a termination, a profile or scheduled step, a step at its own
-        temperature, a step not written as text, a power step ending on a voltage
-        without an operator, a current cut-off with one, or a recording interval
-        (``period``).
+    list[list[dict[str, str]]]
+        Per cycle, per step, ``{key: event name}``; a voltage termination pybamm
+        ignores, on a step without a direction, is left out.
     """
-    return bool(experiment.termination) or any(
-        is_profile_step(step)
-        or not step.description
-        or _power_to_voltage(step)
-        or _signed_current_end(step)
-        or step.period is not None
-        or step.start_time is not None
-        or step_temperature(step, ambient) != ambient
+    cycles = []
+    for steps in _split_cycles(experiment.steps, experiment.cycle_lengths):
+        cycle = []
+        for step in steps:
+            ends = {}
+            for term in step.termination:
+                name = term.get_event_name(step)
+                if name is None:
+                    continue
+                if (variable := _end_variable(term)) is None:
+                    ends[name.removesuffix(" [experiment]")] = name
+                    continue
+                operator = term.operator
+                if operator is None:
+                    operator = (
+                        term._get_operator(step) if variable == "Voltage" else "<"
+                    )
+                ends[f"{variable} {operator}"] = name
+            cycle.append(ends)
+        cycles.append(cycle)
+    return cycles
+
+
+def next_starts(experiment: pybamm.Experiment) -> list[list[float | None]]:
+    """When the scheduled step after each step starts, cycle by cycle.
+
+    Parameters
+    ----------
+    experiment : pybamm.Experiment
+        The experiment.
+
+    Returns
+    -------
+    list[list[float | None]]
+        Per cycle, per step, seconds from the experiment's first start; None for a
+        step not followed by a scheduled one.
+    """
+    first = experiment.initial_start_time
+    offsets = [
+        None
+        if step.next_start_time is None
+        else (step.next_start_time - first).total_seconds()
         for step in experiment.steps
+    ]
+    return _split_cycles(offsets, experiment.cycle_lengths)
+
+
+def _absorbs_padding(step: Any) -> bool:
+    """Whether ``step`` is a rest with no end of its own, which rests on through the
+    padding pybamm adds before a scheduled step."""
+    kind = type(step).__name__.lower()
+    rest = kind == "rest" or (
+        "current" in kind
+        and not is_profile_step(step)
+        and getattr(step, "value", None) == 0
     )
+    return rest and all(term.get_event_name(step) is None for term in step.termination)
 
 
-def _power_to_voltage(step: Any) -> bool:
-    """Whether a power step ends on a voltage whose operator comes from its direction."""
-    return type(step).__name__ == "Power" and any(
-        type(term).__name__ == "VoltageTermination" and term.operator is None
-        for term in step.termination
-    )
-
-
-def _signed_current_end(step: Any) -> bool:
-    """Whether a step ends on a current with an operator, which pybamm compares by
-    sign and the server's text parser by magnitude."""
-    return any(
-        type(term).__name__ == "CurrentTermination" and term.operator is not None
-        for term in step.termination
-    )
+def experiment_limits(
+    experiment: pybamm.Experiment, cells_in_series: float
+) -> dict[str, float]:
+    """An experiment's ``termination`` on time, in seconds, and on voltage, as a cell
+    voltage: pybamm compares it with the battery's, the engine with the cell's."""
+    limits = {}
+    if (time := experiment.termination.get("time")) is not None:
+        limits["time"] = float(time)
+    if (voltage := experiment.termination.get("voltage")) is not None:
+        limits["voltage"] = voltage[0] / cells_in_series
+    return limits
 
 
 def step_temperature(step: Any, ambient: float) -> float:
@@ -203,7 +266,7 @@ def experiment_protocol(
     ambient: float,
     initial: float,
     cells_in_series: float = 1,
-    cutoffs: Mapping[str, float] | None = None,
+    variables: Any = None,
 ) -> dict[str, Any]:
     """Convert an experiment to a UCP protocol dict.
 
@@ -225,9 +288,9 @@ def experiment_protocol(
         Cells in series, since pybamm compares voltage terminations and step
         voltage cut-offs with the battery voltage and the engine reads the cell
         voltage.
-    cutoffs : Mapping[str, float], optional
-        A custom model's voltage cut-offs by step direction, written into each step
-        with no voltage end of its own (see :func:`with_cutoffs`).
+    variables : dict, optional
+        The model's variables, which custom steps and terminations are functions of;
+        each is sent as the pybamm expression it gives. Needed only for those.
 
     Returns
     -------
@@ -238,16 +301,16 @@ def experiment_protocol(
     Raises
     ------
     NotImplementedError
-        If a step is neither a constant current, C-rate, power, voltage or rest step
-        nor a current or power profile, or a step's termination has no UCP
-        equivalent.
+        If a step is neither a constant current, C-rate, power, voltage, rest or
+        custom step nor a current or power profile, or a step's termination has no
+        UCP equivalent.
     """
     drive_cycles: dict[str, list[list[float]]] = {}
     keys = [_step_key(step) for step in experiment.steps]
     steps = dict(zip(keys, experiment.steps, strict=True))
     profiles: dict[Any, dict[str, Any]] = {}
-    voltage = experiment.termination.get("voltage")
-    limit = None if voltage is None else voltage[0] / cells_in_series
+    limits = experiment_limits(experiment, cells_in_series)
+    limit = limits.get("voltage")
     # Every step converted so far, which a voltage hold takes its direction from.
     previous: list[dict[str, Any]] = []
 
@@ -261,8 +324,7 @@ def experiment_protocol(
                     profiles[key] = _profile_step(step, drive_cycles, cells_in_series)
                 converted.append(profiles[key])
             else:
-                converted.append(_text_step(step, previous, cells_in_series))
-            converted[-1] = with_cutoffs(converted[-1], cutoffs)
+                converted.append(_text_step(step, previous, cells_in_series, variables))
             if step.period is not None:
                 ((kind, params),) = converted[-1].items()
                 resolution = {"period": float(step.period)}
@@ -276,23 +338,18 @@ def experiment_protocol(
         ]
 
     if any(step.start_time is not None for step in experiment.steps):
-        cycles = []
-        start = 0
-        for length in experiment.cycle_lengths:
-            cycles.append(
-                list(
-                    zip(
-                        experiment.steps[start : start + length],
-                        convert_cycle(keys[start : start + length]),
-                        strict=True,
-                    )
-                )
+        cycles = [
+            list(zip(steps, convert_cycle(cycle), strict=True))
+            for steps, cycle in zip(
+                _split_cycles(experiment.steps, experiment.cycle_lengths),
+                _split_cycles(keys, experiment.cycle_lengths),
+                strict=True,
             )
-            start += length
+        ]
         blocks = _scheduled_blocks(cycles, ambient, limit)
     else:
-        # Each run converts once, as the server parses ``[(...)] * N``: a voltage
-        # hold opening a repeat must not take its direction from the previous one.
+        # Each run converts once: a voltage hold opening a repeat must not take its
+        # direction from the previous one.
         blocks = []
         for i, (cycle, n) in enumerate(
             cycle_runs(keys, experiment.cycle_lengths), start=1
@@ -309,7 +366,7 @@ def experiment_protocol(
                     "repeat": n,
                 }
             )
-    time = experiment.termination.get("time")
+    time = limits.get("time")
     if time is not None:
         blocks = [
             {"name": "Experiment", "steps": blocks, "ends": [f"Duration > {time}"]}
@@ -467,7 +524,7 @@ def _scheduled_blocks(
             if temperature != ambient:
                 steps.append(_ramp(temperature))
             ((kind, params),) = last.items()
-            if kind == "Rest" and not params.get("ends"):
+            if _absorbs_padding(flat[stop - 1][0]):
                 # A rest and its padding rest are one rest to the window's end.
                 steps.append({"Rest": {**params, "duration": gap}})
             else:
@@ -536,11 +593,12 @@ def with_t_interp(protocol: dict[str, Any], t_interp: list[float]) -> dict[str, 
 def plain_solve_protocol(
     current: Any,
     duration: float,
-    lower_cutoff: float | None,
-    upper_cutoff: float | None,
     ramp_to: float | None = None,
 ) -> dict[str, Any]:
     """Convert a plain solve to a UCP protocol dict.
+
+    The step ends only at ``duration``: the model's own events, kept as a plain
+    pybamm solve keeps them, stop it earlier (see :func:`protocol_json`).
 
     Parameters
     ----------
@@ -548,10 +606,6 @@ def plain_solve_protocol(
         ``Current function [A]``: a constant, or an interpolant over time.
     duration : float
         The last ``t_eval`` time, in seconds.
-    lower_cutoff, upper_cutoff : float or None
-        The voltage cut-offs that end a local solve, written into the step because
-        the protocol engine does not apply the model's voltage events; None for a
-        direction the model has no cut-off for.
     ramp_to : float, optional
         The ambient temperature in °C, when the cell starts elsewhere; the protocol
         then opens by ramping to it.
@@ -574,18 +628,14 @@ def plain_solve_protocol(
         if current == 0:
             step = {"Rest": {"duration": duration, "ends": []}}
         else:
-            kind, cutoff, end = (
-                ("Discharge", lower_cutoff, f"Voltage < {lower_cutoff}")
-                if current > 0
-                else ("Charge", upper_cutoff, f"Voltage > {upper_cutoff}")
-            )
+            kind = "Discharge" if current > 0 else "Charge"
             value = abs(float(current))
             step = {
                 kind: {
                     "mode": "Current",
                     "value": value,
                     "duration": duration,
-                    "ends": [] if cutoff is None else [end],
+                    "ends": [],
                 }
             }
         return {"steps": [*opening, step]}
@@ -619,25 +669,19 @@ def plain_solve_protocol(
             "extend the profile."
         )
     drive_cycles: dict[str, list[list[float]]] = {}
-    step = _drive_cycle_step(
-        current,
-        "Current",
-        duration,
-        [
-            end
-            for end, cutoff in (
-                (f"Voltage < {lower_cutoff}", lower_cutoff),
-                (f"Voltage > {upper_cutoff}", upper_cutoff),
-            )
-            if cutoff is not None
-        ],
-        drive_cycles,
-    )
+    step = _drive_cycle_step(current, "Current", duration, [], drive_cycles)
     return {"steps": [*opening, step], "drive_cycles": drive_cycles}
 
 
-def protocol_json(protocol: dict[str, Any]) -> str:
-    """Serialise a UCP protocol dict; JSON is YAML, which the server parses."""
+def protocol_json(protocol: dict[str, Any], *, experiment: bool) -> str:
+    """Serialise a UCP protocol dict; JSON is YAML, which the server parses.
+
+    The protocol keeps the model's own events as pybamm does: for an ``experiment``
+    with the voltage cut-offs widened by 1 V, so its steps' voltage limits are met
+    first, and for a plain solve unchanged.
+    """
+    model_events = "experiment" if experiment else "solve"
+    protocol = {**protocol, "global": {"model_events": model_events}}
     return json.dumps(protocol, separators=(",", ":"))
 
 
@@ -716,23 +760,32 @@ def _profile_end(term: Any, step: Any, cells_in_series: float) -> str:
 
 
 def _text_step(
-    step: Any, previous: list[dict[str, Any]], cells_in_series: float
+    step: Any,
+    previous: list[dict[str, Any]],
+    cells_in_series: float,
+    variables: Any = None,
 ) -> dict[str, Any]:
-    """Convert a constant-value step as the server's PyBaMM-text parser does.
+    """Convert a constant-value or custom step to the UCP step it describes.
 
     A voltage cut-off is divided by the cells in series: pybamm compares it with
     the battery voltage, the engine with the cell's. A voltage hold is not, as
-    pybamm holds the cell voltage.
+    pybamm holds the cell voltage. A custom step's control law and a custom
+    termination are sent as the expressions their functions give on ``variables``.
     """
+    import pybamm
+
+    custom = _custom_control(step, variables)
     step_type = type(step).__name__.lower()
-    value = getattr(step, "value", None)
+    value = None if custom else getattr(step, "value", None)
     if value is not None:
         if not isinstance(value, Number):
             raise NotImplementedError(
                 f"{_POC_LIMIT} experiment steps with a constant value; got {step!r}."
             )
         value = abs(value)
-    if "voltage" in step_type:
+    if custom is not None:
+        mode = custom["mode"]
+    elif "voltage" in step_type:
         mode = "Voltage"
     elif "current" in step_type:
         mode = "Current"
@@ -743,7 +796,10 @@ def _text_step(
     else:  # A rest: check_steps admits no other step.
         mode = "Current"
 
-    if step_type == "rest" or (value == 0 and mode == "Current"):
+    if custom is not None:
+        # The control law is signed, so the direction only names the step.
+        direction = "Charge" if step.direction == "charge" else "Discharge"
+    elif step_type == "rest" or (value == 0 and mode == "Current"):
         direction = "Rest"
     elif mode == "Voltage":
         direction = _last_direction(previous)
@@ -751,11 +807,19 @@ def _text_step(
         direction = "Discharge" if step.direction == "discharge" else "Charge"
 
     duration = float(step.duration) if step.input_duration else None
-    ends = []
+    ends: list[Any] = []
     for term in step.termination:
-        variable = type(term).__name__.lower().replace("termination", "").capitalize()
-        if variable == "Crate":
-            variable = "C-rate"
+        if isinstance(term, pybamm.step.CustomTermination):
+            expression = term.get_event_expression(_require(variables, step), step)
+            ends.append(
+                {
+                    "type": "Expression",
+                    "name": term.name.removesuffix(" [experiment]"),
+                    "expression": _expression(expression),
+                }
+            )
+            continue
+        variable = _end_variable(term)
         operator = term.operator
         if variable == "Current" and operator is not None:
             # pybamm compares the signed current, the engine its magnitude.
@@ -764,10 +828,17 @@ def _text_step(
                 f"termination='50 mA'); step {step!r} has {term!r}."
             )
         if operator is None:
-            if mode == "Voltage" and variable in ("Current", "C-rate"):
+            if (mode == "Voltage" or custom is not None) and variable in (
+                "Current",
+                "C-rate",
+            ):
+                # pybamm stops these steps once the current's magnitude falls to it.
                 operator = "<"
             elif mode != "Voltage" and variable == "Voltage":
-                operator = ">" if direction == "Charge" else "<"
+                operator = term._get_operator(step)
+                if operator is None:
+                    # pybamm ignores it on a step without a direction.
+                    continue
             else:
                 raise NotImplementedError(
                     f"{_POC_LIMIT} step terminations whose direction is implied by "
@@ -780,41 +851,42 @@ def _text_step(
 
     if direction == "Rest":
         return {"Rest": {"duration": duration, "ends": ends}}
+    if custom is not None:
+        return {direction: {**custom, "duration": duration, "ends": ends}}
     return {
         direction: {"mode": mode, "value": value, "duration": duration, "ends": ends}
     }
 
 
-def with_cutoffs(
-    item: dict[str, Any], cutoffs: Mapping[str, float] | None
-) -> dict[str, Any]:
-    """``item``, ending at a custom model's voltage cut-offs unless it ends on voltage.
+def _custom_control(step: Any, variables: Any) -> dict[str, Any] | None:
+    """A custom step's UCP mode and control law, or None for any other step."""
+    import pybamm
 
-    A charge or discharge step gets its direction's cut-off. A profile can change
-    direction mid-step, so it gets both, as a local solve stops at either event.
-    """
-    if not cutoffs:
-        return item
-    ((kind, params),) = item.items()
-    ends = list(params.get("ends") or [])
-    on_voltage = any(
-        isinstance(end, str) and end.startswith("Voltage ") for end in ends
-    )
-    if kind == "Rest" or params.get("mode") == "Voltage" or on_voltage:
-        return item
-    directions = (
-        ("discharge", "charge")
-        if kind == "DriveCycle"
-        else ("discharge" if kind == "Discharge" else "charge",)
-    )
-    added = [
-        f"Voltage {'<' if direction == 'discharge' else '>'} {cutoffs[direction]}"
-        for direction in directions
-        if direction in cutoffs
-    ]
-    if not added:
-        return item
-    return {kind: {**params, "ends": [*ends, *added]}}
+    if isinstance(step, pybamm.step.CustomStepExplicit):
+        law = step.current_value_function(_require(variables, step))
+        return {"mode": "Current expression", "expression": _expression(law)}
+    if isinstance(step, pybamm.step.CustomStepImplicit):
+        law = step.current_rhs_function(_require(variables, step))
+        mode = f"{step.control.capitalize()} control"
+        return {"mode": mode, "expression": _expression(law)}
+    return None
+
+
+def _require(variables: Any, step: Any) -> Any:
+    if variables is None:
+        raise ValueError(
+            f"Converting {step!r} needs the model's variables, which its functions "
+            "are evaluated on."
+        )
+    return variables
+
+
+def _expression(symbol: Any) -> dict[str, Any]:
+    """A pybamm expression in pybamm's Serialise format, which the server reads."""
+    import pybamm
+    from pybamm.expression_tree.operations.serialise import convert_symbol_to_json
+
+    return convert_symbol_to_json(pybamm.convert_to_symbol(symbol))
 
 
 def _last_direction(previous: list[dict[str, Any]]) -> str:

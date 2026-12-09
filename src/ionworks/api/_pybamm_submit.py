@@ -291,14 +291,11 @@ def _model_part(client: Any, run: Run, project_id: str) -> _ModelPart:
 def _check_simulation(simulation: pybamm.Simulation) -> None:
     """Refuse what a simulation would do differently on Ionworks, before any upload.
 
-    Warns when the model has stop events the server does not apply.
-
     Raises
     ------
     NotImplementedError
         If the model's family does not run on Ionworks (see
-        ``_pybamm_translate.check_model_family``), its events were changed (see
-        ``_pybamm_translate.validate_model_events``), its mesh cannot be sent (see
+        ``_pybamm_translate.check_model_family``), its mesh cannot be sent (see
         ``_pybamm_translate.check_serialisable_submeshes``), or an experiment step
         cannot run as described (see ``_pybamm_ucp.check_steps``).
     """
@@ -307,17 +304,7 @@ def _check_simulation(simulation: pybamm.Simulation) -> None:
     translate.check_model_family(model, experiment)
     if experiment is not None:
         ucp.check_steps(experiment)
-    translate.validate_model_events(model)
     translate.check_serialisable_submeshes(simulation)
-    if dropped := translate.dropped_events(model):
-        warnings.warn(
-            "Ionworks does not stop this run at the model's own limits: "
-            f"{', '.join(dropped)}. A local pybamm solve stops when it reaches one; "
-            "on Ionworks the run carries on or fails in the solver. If a run may "
-            "reach one, check it with ionworks.pybamm.configure(local=True).",
-            UserWarning,
-            skip_file_prefixes=(_PACKAGE_DIR,),
-        )
 
 
 def _run_values(run: Run) -> pybamm.ParameterValues:
@@ -401,30 +388,20 @@ def _prepare(
         start = parameter_values.copy()
         start.update(
             {"Initial temperature [K]": temperature + 273.15},
-            check_already_exists=False,
         )
         if voltage:  # The server takes an SOC: send the one the voltage sets.
             start = translate.at_voltage(model, start, initial_soc, run.direction)
         initial_soc = translate.parameter_set_soc(
             model, start, voltage=run.initial_soc if voltage else None
         )
-    cutoffs = translate.step_cutoffs(model, parameter_values)
     protocol = translate.protocol_text(
-        experiment,
-        t_eval,
-        parameter_values,
-        model,
-        cutoffs,
-        t_interp=run.t_interp,
-        initial_soc=initial_soc,
+        experiment, t_eval, parameter_values, model, t_interp=run.t_interp
     )
     payload: dict[str, Any] = {
         "parameterized_model": part.parameterized_model,
         "protocol_experiment": {
             "protocol": protocol,
-            "name": translate.protocol_name(
-                experiment, t_eval, parameter_values, cutoffs
-            ),
+            "name": translate.protocol_name(experiment, t_eval, parameter_values),
         },
         "experiment_parameters": {
             "Temperature [°C]": temperature,
@@ -470,6 +447,12 @@ def _prepare(
         solution["inputs"] = dict(inputs or {})
         solution["save_at_cycles"] = run.save_at_cycles
         solution["planned_cycles"] = len(experiment.cycle_lengths)
+        solution["step_ends"] = ucp.step_ends(experiment)
+        solution["next_starts"] = ucp.next_starts(experiment)
+        cells = parameter_values.get(
+            "Number of cells connected in series to make a battery", 1
+        )
+        solution["experiment_limits"] = ucp.experiment_limits(experiment, float(cells))
     return _Prepared(payload, solution)
 
 

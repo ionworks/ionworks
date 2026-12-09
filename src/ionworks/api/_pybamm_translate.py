@@ -38,8 +38,7 @@ def check_model_family(
 
     An equivalent-circuit model runs only unedited, rebuilt on the server from its
     options; pybamm cannot yet reload one sent whole. It runs only without an
-    experiment: the protocol engine does not stop a step at the model's 0% or 100%
-    SoC, so a step that reaches one would run on outside the model's range.
+    experiment, which the protocol engine does not yet run one under.
 
     Parameters
     ----------
@@ -60,8 +59,7 @@ def check_model_family(
     if isinstance(model, pybamm.equivalent_circuit.Thevenin) and experiment is not None:
         raise NotImplementedError(
             f"{_POC_LIMIT} equivalent-circuit models only in a solve without an "
-            "experiment: a step would not stop at the model's 0% or 100% SoC, and "
-            "would run on past it with wrong results. Solve with t_eval and a "
+            "experiment for now. Solve with t_eval and a "
             "'Current function [A]', or run it locally with "
             "ionworks.pybamm.configure(local=True)."
         )
@@ -206,106 +204,6 @@ def model_structure(model: pybamm.BaseModel) -> tuple:
     )
 
 
-#: The cut-off parameter a custom model's voltage-limit event compares against, and
-#: the direction of step it stops.
-_CUTOFFS = {
-    "discharge": "Lower voltage cut-off [V]",
-    "charge": "Upper voltage cut-off [V]",
-}
-
-
-def validate_model_events(model: pybamm.BaseModel) -> None:
-    """Refuse events the protocol runner would silently discard.
-
-    Built-in model events are handled by the protocol engine. A custom model class may
-    have voltage cut-off events, which are written into the protocol's steps (see
-    :func:`step_cutoffs`); any other custom event cannot be preserved by that engine. A
-    model with no events (``model.events = []``) gets no stop conditions.
-    """
-    events = sorted(
-        (event.name, event.expression.id, event.event_type.value)
-        for event in model.events
-    )
-    if _events_as_built(model):
-        supported = not events or events == _fresh_structure(model)[-1]
-    else:
-        supported = len(_cutoff_directions(model)) == len(model.events)
-    if not supported:
-        raise NotImplementedError(
-            f"{_POC_LIMIT} unchanged built-in model events, no events at all "
-            "(model.events = []), or custom models whose only events are voltage "
-            "cut-offs ('Voltage [V]' minus 'Lower voltage cut-off [V]', or 'Upper "
-            "voltage cut-off [V]' minus 'Voltage [V]'). The protocol runner cannot "
-            "preserve other model events; express stop conditions in a "
-            "pybamm.Experiment instead."
-        )
-
-
-def _events_as_built(model: pybamm.BaseModel) -> bool:
-    """Whether a model's events are judged against its class's own, as built.
-
-    A built-in class that cannot be rebuilt from the model's options has nothing to
-    compare against, so its events are read as a custom model's are.
-    """
-    return _builtin_family(model) is not None and _fresh_structure(model) is not None
-
-
-def _cutoff_shapes(model: pybamm.BaseModel) -> dict[int, str]:
-    """A voltage cut-off event's expression id, and the step direction it stops."""
-    import pybamm
-
-    voltage = model.variables.get("Voltage [V]")
-    if voltage is None:
-        return {}
-    low = pybamm.Parameter(_CUTOFFS["discharge"])
-    high = pybamm.Parameter(_CUTOFFS["charge"])
-    return {(voltage - low).id: "discharge", (high - voltage).id: "charge"}
-
-
-def _cutoff_directions(model: pybamm.BaseModel) -> list[str]:
-    """The step direction each of a custom model's voltage cut-off events stops."""
-    import pybamm
-
-    shapes = _cutoff_shapes(model)
-    return [
-        shapes[event.expression.id]
-        for event in model.events
-        if event.event_type == pybamm.EventType.TERMINATION
-        and event.expression.id in shapes
-    ]
-
-
-def step_cutoffs(
-    model: pybamm.BaseModel, parameter_values: pybamm.ParameterValues
-) -> dict[str, float] | None:
-    """Voltage limits a custom model's own events would stop its steps at.
-
-    The protocol runner replaces model events with its own, so these are written into
-    each step instead, as a local solve would stop there.
-
-    Parameters
-    ----------
-    model : pybamm.BaseModel
-        The model passed to the simulation.
-    parameter_values : pybamm.ParameterValues
-        The run's parameter values, holding the cut-offs.
-
-    Returns
-    -------
-    dict[str, float] or None
-        The cut-off for ``"discharge"`` and/or ``"charge"`` steps, empty for a model
-        with no cut-off events (including ``model.events = []``); None for a built-in
-        model with its own events, which stops at the parameter set's cut-offs as those
-        events do.
-    """
-    if model.events and _events_as_built(model):
-        return None
-    return {
-        direction: float(_required(parameter_values, _CUTOFFS[direction]))
-        for direction in dict.fromkeys(_cutoff_directions(model))
-    }
-
-
 def carrying_discretisation(
     model: pybamm.BaseModel, simulation: pybamm.Simulation
 ) -> pybamm.BaseModel:
@@ -412,38 +310,6 @@ def discretisation_key(model: pybamm.BaseModel) -> str:
         sort_keys=True,
         default=str,
     )
-
-
-def dropped_events(model: pybamm.BaseModel) -> list[str]:
-    """Name the model's stop events a run on Ionworks does not stop at.
-
-    The protocol runner ends each step on the step's own ends, so a model's other
-    termination events (electrode porosity, interface utilisation, crack length, an
-    ECM's surface SoC limits, ...) do not end the run.
-
-    Parameters
-    ----------
-    model : pybamm.BaseModel
-        The model to be solved.
-
-    Returns
-    -------
-    list[str]
-        The names of the termination events, other than the voltage cut-offs.
-    """
-    import pybamm
-
-    cutoffs = _cutoff_shapes(model)
-    # An equivalent-circuit model runs only plain solves, which end at its 0% and
-    # 100% SoC (see ``_soc_stop``).
-    soc = isinstance(model, pybamm.equivalent_circuit.Thevenin)
-    return [
-        event.name
-        for event in model.events
-        if event.event_type == pybamm.EventType.TERMINATION
-        and event.expression.id not in cutoffs
-        and not (soc and event.name in ("Minimum SoC", "Maximum SoC"))
-    ]
 
 
 def _jsonable(value: Any) -> Any:
@@ -572,20 +438,17 @@ def protocol_text(
     t_eval: Sequence[float] | None,
     parameter_values: pybamm.ParameterValues,
     model: pybamm.BaseModel | None = None,
-    cutoffs: Mapping[str, float] | None = None,
     *,
     t_interp: Sequence[float] | None = None,
-    initial_soc: float | None = None,
 ) -> str:
-    """Express what the simulation runs as PyBaMM experiment text.
+    """Express what the simulation runs as a UCP protocol, in JSON.
 
-    With an experiment, each cycle becomes a tuple of its step texts, in a list
-    (``[("Discharge ...", "Rest ..."), ("Charge ...",)]``), so the server increments
-    the cycle number where pybamm does. A run of identical cycles is sent as
-    ``[(...)] * N``, so the server repeats one block rather than storing N copies.
-    Without one, a plain ``solve(t_eval)`` under a constant ``"Current function
-    [A]"`` becomes a single discharge, charge, or rest step lasting until the last
-    ``t_eval`` time, or until the parameter set's voltage cut-off, as locally.
+    With an experiment, each cycle becomes a step block, so the server increments the
+    cycle number where pybamm does, and a run of identical cycles is one block
+    repeated. Without one, a plain ``solve(t_eval)`` becomes a single discharge,
+    charge, rest or current-profile step lasting until the last ``t_eval`` time.
+    Either way the protocol keeps the model's own events as pybamm does, so a run
+    stops at them as locally (see ``_pybamm_ucp.protocol_json``).
 
     Parameters
     ----------
@@ -597,26 +460,15 @@ def protocol_text(
         Parameter values, read for the applied current of a plain solve, the
         temperatures and the cells in series.
     model : pybamm.BaseModel, optional
-        The model, read for whether it uses the initial temperature.
-    cutoffs : Mapping[str, float], optional
-        A custom model's voltage cut-offs (:func:`step_cutoffs`): written into every
-        ``"discharge"`` / ``"charge"`` step with no voltage end of its own, and the
-        only ones a plain solve stops at. None, for a built-in model, ends a plain
-        solve at the parameter set's cut-offs and leaves experiment steps as written.
+        The model, read for its variables, which custom steps and terminations are
+        functions of, and whether it uses the initial temperature.
     t_interp : sequence of float, optional
         Times a plain solve records at, sent as its step's ``resolution.t_interp``.
-    initial_soc : float, optional
-        The SOC the run starts from, read for an equivalent-circuit model's plain
-        solve; defaults to the parameter set's.
 
     Returns
     -------
     str
-        Experiment text: a list of cycle tuples (runs of identical ones as
-        ``[(...)] * N``), or a single step for a plain solve. A run with what text
-        cannot carry (a profile, termination, scheduled step, step temperature,
-        cells in series, a cell starting away from the ambient, or ``t_interp``)
-        gets UCP JSON instead (see ``_pybamm_ucp``).
+        The UCP protocol as JSON (see ``_pybamm_ucp``).
 
     Raises
     ------
@@ -639,37 +491,16 @@ def protocol_text(
                 "Number of cells connected in series to make a battery", 1
             )
         )
-        # The server's text parser compares voltage cut-offs with the cell voltage,
-        # where pybamm compares them with the battery's.
-        if ucp.needs_protocol(experiment, ambient) or initial != ambient or cells != 1:
-            return ucp.protocol_json(
-                ucp.experiment_protocol(
-                    experiment,
-                    ambient=ambient,
-                    initial=initial,
-                    cells_in_series=cells,
-                    cutoffs=cutoffs,
-                )
-            )
-        lines = []
-        for step in experiment.steps:
-            description = step.description
-            if '"' in description:
-                raise NotImplementedError(
-                    f"{_POC_LIMIT} experiment steps written as text without "
-                    f"quotes; got {step!r}."
-                )
-            lines.append(f'"{_with_cutoff(step, description, cutoffs)}"')
-        # Consecutive identical cycles go as ``[cycle] * N``, which the server keeps
-        # as one repeated block rather than N copies of the same steps.
-        runs = [
-            (f"({', '.join(cycle)},)", n)
-            for cycle, n in ucp.cycle_runs(lines, experiment.cycle_lengths)
-        ]
-        if len(runs) == 1 and runs[0][1] > 1:
-            return f"[{runs[0][0]}] * {runs[0][1]}"
-        items = [cycle if n == 1 else f"[{cycle}] * {n}" for cycle, n in runs]
-        return f"[{', '.join(items)}]"
+        return ucp.protocol_json(
+            ucp.experiment_protocol(
+                experiment,
+                ambient=ambient,
+                initial=initial,
+                cells_in_series=cells,
+                variables=None if model is None else model.variables,
+            ),
+            experiment=True,
+        )
 
     if t_eval is None or len(t_eval) == 0:
         raise ValueError("A simulation without an experiment needs t_eval.")
@@ -694,13 +525,6 @@ def protocol_text(
         )
     initial, ambient = temperatures(parameter_values, None, model)
     current = _required(parameter_values, "Current function [A]")
-    if isinstance(model, _thevenin()):
-        if initial_soc is None:
-            initial_soc = parameter_set_soc(model, parameter_values)
-        duration = _soc_stop(current, duration, parameter_values, initial_soc)
-        if times is not None:
-            times = [time for time in times if time <= duration]
-    limits = _plain_cutoffs(parameter_values, cutoffs)
     if times is not None and not isinstance(current, Number):
         # The engine stops at every point of the profile, which a local plain
         # solve does not, so the recorded points would differ.
@@ -709,160 +533,30 @@ def protocol_text(
             "[A]'. Use a pybamm.Experiment with pybamm.step.current(...) and a "
             "period instead."
         )
-    if isinstance(current, Number) and initial == ambient and times is None:
-        return _plain_step_text(float(current), duration, limits)
     protocol = ucp.plain_solve_protocol(
-        current,
-        duration,
-        limits["discharge"],
-        limits["charge"],
-        ramp_to=None if initial == ambient else ambient,
+        current, duration, ramp_to=None if initial == ambient else ambient
     )
     if times is not None:
         protocol = ucp.with_t_interp(protocol, times)
-    return ucp.protocol_json(protocol)
+    return ucp.protocol_json(protocol, experiment=False)
 
 
-def _plain_cutoffs(
-    parameter_values: pybamm.ParameterValues,
-    cutoffs: Mapping[str, float] | None,
-) -> dict[str, float | None]:
-    """The voltage cut-off a plain solve stops at in each direction, if any.
-
-    The server's protocol engine does not apply the model's voltage-limit events, so
-    the cut-off a local solve would stop at is written into the step: the parameter
-    set's for a built-in model, the model's own cut-off events for a custom one.
-    """
-    if cutoffs is None:
-        return {
-            direction: _required(parameter_values, name)
-            for direction, name in _CUTOFFS.items()
-        }
-    return {direction: cutoffs.get(direction) for direction in _CUTOFFS}
-
-
-def _plain_step_text(
-    current: float, duration: float, cutoffs: Mapping[str, float | None]
-) -> str:
-    """A plain solve under a constant current as one experiment step."""
+def _plain_step_name(current: float, duration: float) -> str:
+    """Name a plain solve under a constant current as one experiment step."""
     if current == 0:
         return f"Rest for {duration} seconds"
-    direction = "discharge" if current > 0 else "charge"
-    text = f"{direction.capitalize()} at {abs(current)} A for {duration} seconds"
-    limit = cutoffs[direction]
-    return text if limit is None else f"{text} or until {limit} V"
-
-
-def _thevenin() -> type:
-    import pybamm
-
-    return pybamm.equivalent_circuit.Thevenin
-
-
-def _soc_stop(
-    current: Any,
-    duration: float,
-    parameter_values: pybamm.ParameterValues,
-    initial_soc: float,
-) -> float:
-    """When an equivalent-circuit model's 0% or 100% SoC event ends a plain solve.
-
-    The protocol engine drops model events, so the step lasts until then instead. Its
-    SoC counts the charge the current passes, and a plain solve fixes the current in
-    advance, so that time is known before the run.
-
-    Parameters
-    ----------
-    current : float or pybamm.Interpolant
-        ``Current function [A]``: a constant, or a linear interpolant over time.
-    duration : float
-        The last ``t_eval`` time, in seconds.
-    parameter_values : pybamm.ParameterValues
-        Parameter values holding ``Cell capacity [A.h]``.
-    initial_soc : float
-        The SoC the run starts from, as a fraction.
-
-    Returns
-    -------
-    float
-        The time the SoC first reaches 0 or 1, or ``duration`` if it does not.
-
-    Raises
-    ------
-    NotImplementedError
-        If the cell capacity is not a constant.
-    ValueError
-        If the run starts at an SoC limit and moves past it, which pybamm refuses.
-    """
-    import numpy as np
-
-    capacity = _required(parameter_values, "Cell capacity [A.h]")
-    if not isinstance(capacity, Number):
-        raise NotImplementedError(
-            f"{_POC_LIMIT} a constant 'Cell capacity [A.h]' for an equivalent-circuit "
-            f"model's plain solve; got {type(capacity).__name__}."
-        )
-    if isinstance(current, Number):
-        t, i = np.array([0.0, duration]), np.full(2, float(current))
-    else:
-        t = np.asarray(current.x[0], dtype=float)
-        i = np.asarray(current.y, dtype=float).ravel()
-        keep = t < duration
-        t, i = (
-            np.append(t[keep], duration),
-            np.append(i[keep], np.interp(duration, t, i)),
-        )
-    # The charge passed, in A.s, at which the SoC reaches 0 (discharging, current
-    # positive) or 1 (charging).
-    limits = (
-        (initial_soc * capacity * 3600, 1),
-        ((initial_soc - 1) * capacity * 3600, -1),
-    )
-    passed = 0.0
-    for t0, t1, i0, i1 in zip(t[:-1], t[1:], i[:-1], i[1:], strict=True):
-        slope = (i1 - i0) / (t1 - t0)
-        # Within a segment the charge passed is passed + i0 s + slope s^2 / 2.
-        hits = [
-            root.real
-            for limit, sign in limits
-            for root in np.roots([slope / 2, i0, passed - limit])
-            if abs(root.imag) < 1e-12
-            and 0 <= root.real <= t1 - t0
-            and sign * (i0 + slope * root.real) > 0
-        ]
-        if hits:
-            stop = float(t0 + min(hits))
-            if stop == 0:
-                raise ValueError(
-                    f"The run starts at {initial_soc:.0%} SoC and the current moves it "
-                    "past that limit at once, which pybamm refuses too."
-                )
-            return stop
-        passed += (i0 + i1) / 2 * (t1 - t0)
-    return duration
+    direction = "Discharge" if current > 0 else "Charge"
+    return f"{direction} at {abs(current)} A for {duration} seconds"
 
 
 #: Longest protocol name sent; longer ones end in an ellipsis.
 _MAX_NAME = 100
 
 
-def _with_cutoff(
-    step: Any, description: str, cutoffs: Mapping[str, float] | None
-) -> str:
-    """``description``, ending at its direction's cut-off unless it ends on voltage."""
-    cutoff = (cutoffs or {}).get(getattr(step, "direction", None) or "")
-    if cutoff is None or any(
-        type(end).__name__ == "VoltageTermination" for end in step.termination or []
-    ):
-        return description
-    return f"{description} or until {cutoff} V"
-
-
 def protocol_name(
     experiment: pybamm.Experiment | None,
     t_eval: Sequence[float] | None = None,
     parameter_values: pybamm.ParameterValues | None = None,
-    cutoffs: Mapping[str, float] | None = None,
 ) -> str:
     """Name a protocol after what it does, e.g. ``"Discharge at 1C …; Rest … × 100"``.
 
@@ -874,8 +568,6 @@ def protocol_name(
         Times passed to a plain ``solve``, whose last one is its step's duration.
     parameter_values : pybamm.ParameterValues, optional
         A plain solve's parameter values, read for its current.
-    cutoffs : mapping, optional
-        A custom model's cut-offs, from :func:`step_cutoffs`.
 
     Returns
     -------
@@ -887,11 +579,7 @@ def protocol_name(
     if experiment is None:
         current = _required(parameter_values, "Current function [A]")
         if isinstance(current, Number):
-            name = _plain_step_text(
-                float(current),
-                float(t_eval[-1]),
-                _plain_cutoffs(parameter_values, cutoffs),
-            )
+            name = _plain_step_name(float(current), float(t_eval[-1]))
         else:
             name = "Current profile (pybamm)"
     else:

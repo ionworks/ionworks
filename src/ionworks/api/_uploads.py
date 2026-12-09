@@ -59,11 +59,6 @@ class _SignedPutError(IonworksError):
         self.status_code = status_code
 
 
-def _normalize_url(url: str) -> str:
-    """Replace Docker-internal hostname with localhost for local development."""
-    return url.replace("host.docker.internal", "localhost")
-
-
 def upload_to_signed_url(
     signed_url: str,
     data: bytes | io.IOBase,
@@ -75,8 +70,7 @@ def upload_to_signed_url(
     Parameters
     ----------
     signed_url : str
-        The signed URL to PUT the data to. Docker-internal hostnames are
-        rewritten to localhost for local development.
+        The signed URL to PUT the data to.
     data : bytes | io.IOBase
         The file content as bytes or an open binary file handle.
     timeout : tuple[float, float] | float, optional
@@ -90,10 +84,12 @@ def upload_to_signed_url(
     IonworksError
         If the upload request fails.
     """
-    url = _normalize_url(signed_url)
     try:
         response = requests.put(
-            url, data=data, headers={"Content-Type": content_type}, timeout=timeout
+            signed_url,
+            data=data,
+            headers={"Content-Type": content_type},
+            timeout=timeout,
         )
         response.raise_for_status()
     except requests.exceptions.RequestException as e:
@@ -322,7 +318,7 @@ def _make_s3_client(mp, boto3, BotoConfig, timeout=None):
     connect_timeout, read_timeout = _split_timeout(timeout)
     client = boto3.client(
         "s3",
-        endpoint_url=_normalize_url(mp.endpoint),
+        endpoint_url=mp.endpoint,
         region_name=mp.region,
         aws_access_key_id=mp.access_key_id,
         aws_secret_access_key=mp.secret_access_key,

@@ -12,6 +12,7 @@ from ..objective_functions.regularizers import Prior, resolve_priors_field
 from ..objectives.objectives import ObjectiveUnion
 from ..parameter_estimators.parameter_estimators import OptimizerUnion
 from ..serialize import reject_null_parameter_values
+from ..templates import contains_slot
 
 # ``priors`` carry a parameter name taken from their mapping key, so they are
 # reshaped + validated by the ``_resolve_priors`` before-validator; permissive
@@ -414,7 +415,8 @@ class DataFit(BaseSchema):
         """
         if type(self) is not DataFit:
             return self
-        if not isinstance(self.objectives, dict):
+        # A template's ``$each`` marker expands into the named dict itself.
+        if not isinstance(self.objectives, dict) and not contains_slot(self.objectives):
             if self.objectives is None:
                 raise ValueError("'objectives' must not be None")
             name = self.objectives.__class__.__name__

@@ -68,6 +68,18 @@ def _coerce_pipeline_to_dict(config: "Pipeline | dict[str, Any]") -> dict[str, A
     return pipeline.to_config()
 
 
+def _refuse_slots(config: dict[str, Any]) -> None:
+    """Raise if ``config`` still holds template slots, which can't run as they are."""
+    from .. import pipeline as iws
+
+    if iws.has_slots(config):
+        raise ValueError(
+            "The pipeline has template slots (S.* markers) to fill in, so it can't "
+            "run as it is. Store it with client.pipeline_template.create and run it "
+            "with client.pipeline_template.instantiate or from Studio."
+        )
+
+
 #: Keys only a parameter estimator writes; alongside validation stats they mark
 #: a fit that re-validated its best-fit params, not a Validation element.
 _FIT_SIGNALS = frozenset(
@@ -596,8 +608,11 @@ class PipelineClient:
         Raises
         ------
         ValueError
-            If the configuration is invalid.
+            If the configuration is invalid, or holds template slots.
         """
+        # Lazy-import iws to keep the SDK's import footprint pybamm-free.
+        from .. import pipeline as _iws
+
         # Pull SDK-only fields out of dict form before passing to iws.Pipeline,
         # which has extra='forbid' and would reject project_id/options at the top level.
         if isinstance(config, dict):
@@ -620,19 +635,22 @@ class PipelineClient:
         else:
             config_for_validate = config
             # Schema instance carries name/description on itself; pull defaults.
-            # Lazy-import iws to keep the SDK's import footprint pybamm-free.
-            from .. import pipeline as _iws
-
             if isinstance(config, _iws.Pipeline):
                 name = name if name is not None else config.name
                 description = (
                     description if description is not None else config.description
                 )
 
+        # A dict is checked before validation, which would reject its markers less
+        # helpfully; a schema instance after, on the config it serializes to anyway.
+        if isinstance(config_for_validate, dict):
+            _refuse_slots(config_for_validate)
         try:
             # Coerce / validate the pipeline shape first so type errors and
             # schema-shape errors surface before metadata resolution.
             payload = _coerce_pipeline_to_dict(config_for_validate)
+            if not isinstance(config_for_validate, dict):
+                _refuse_slots(payload)
             # Fall back to the client's default project_id before the
             # metadata validator consults env vars — same precedence as
             # the legacy single-config flow used.

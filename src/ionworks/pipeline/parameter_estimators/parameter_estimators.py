@@ -328,6 +328,15 @@ class DEOptions(_AlgorithmOptions):
         population size.
     boundary_handling : str, optional
         Boundary handling strategy. Default ``"reflect"``.
+    steady_state : bool, optional
+        Replace population members as results arrive instead of a whole
+        generation at a time, so one slow evaluation holds up only its own
+        member. A generation is then any ``population_size`` results. A seed
+        reproduces the fit only if results arrive in the same order; ``False``
+        waits for each whole generation, which a seed reproduces exactly. A member
+        whose evaluation has run far past its objective's others is left out of the
+        population-convergence check until that evaluation returns or is stopped.
+        Default ``True``.
     """
 
     mutation_strategy: str | None = Field(
@@ -393,6 +402,19 @@ class DEOptions(_AlgorithmOptions):
         default=None,
         description=(
             "Strategy for individuals that leave the search box. Default ``'reflect'``."
+        ),
+    )
+    steady_state: bool | None = Field(
+        default=None,
+        description=(
+            "Replace population members as results arrive instead of a whole "
+            "generation at a time, so one slow evaluation holds up only its own "
+            "member. A generation is then any ``population_size`` results. A seed "
+            "reproduces the fit only if results arrive in the same order; ``False`` "
+            "waits for each whole generation, which a seed reproduces exactly. A "
+            "member whose evaluation has run far past its objective's others is "
+            "left out of the population-convergence check until that evaluation "
+            "returns or is stopped. Default ``True``."
         ),
     )
 

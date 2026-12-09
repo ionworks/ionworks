@@ -6,6 +6,7 @@ from pydantic import Field, model_validator
 
 from .._types import NumberLike
 from ..base import BaseSchema
+from ..templates import contains_slot
 
 # Tuple from Python construction; list when round-tripped through JSON.
 _Bounds = tuple[NumberLike, NumberLike] | list[NumberLike]
@@ -163,7 +164,7 @@ class Parameter(BaseSchema):
     @model_validator(mode="after")
     def upper_bound_greater_than_lower(self):
         """Validate that upper bound is greater than lower bound."""
-        if self.bounds is not None:
+        if self.bounds is not None and not contains_slot(self.bounds):
             if self.bounds[0] >= self.bounds[1]:
                 raise ValueError("Bounds must be strictly increasing")
         return self

@@ -235,6 +235,52 @@ def window_rows(frame, time_range):
     return kept
 
 
+def _slice_steps(steps, first_step=None, last_step=None):
+    """Select the steps from ``first_step`` to ``last_step`` of a step summary.
+
+    Parameters
+    ----------
+    steps : pl.DataFrame, pd.DataFrame or dict
+        The measurement's full step summary, one row per step.
+    first_step, last_step : int, str or dict, optional
+        The first and last step to keep, in any form the ``DataLoader``
+        ``first_step``/``last_step`` options accept. Default to the first and last
+        step of the summary.
+
+    Returns
+    -------
+    tuple
+        ``(sliced_steps, initial_voltage, start_idx, end_idx)``: the kept steps as a
+        Polars DataFrame; the voltage the kept window starts at (the start voltage of
+        step 0, otherwise the end voltage of the step before ``first_step``); and
+        the time-series row range ``[start_idx, end_idx)`` the kept steps cover. An
+        empty summary gives ``(steps, None, 0, 0)``.
+    """
+    steps_pl = DataLoader._to_polars(steps)
+    if steps_pl.height == 0:
+        return steps_pl, None, 0, 0
+
+    first_step_idx = DataLoader._get_step(first_step, steps_pl, first=True)
+    last_step_idx = DataLoader._get_step(last_step, steps_pl, first=False)
+
+    if last_step_idx < first_step_idx:
+        raise ValueError(
+            f"last_step ({last_step_idx}) must not be less than "
+            f"first_step ({first_step_idx})"
+        )
+
+    sliced_steps_pl = steps_pl.slice(first_step_idx, last_step_idx - first_step_idx + 1)
+
+    if first_step_idx == 0:
+        initial_voltage = float(sliced_steps_pl["Start voltage [V]"][0])
+    else:
+        initial_voltage = float(steps_pl["End voltage [V]"][first_step_idx - 1])
+
+    start_idx = int(sliced_steps_pl["Start index"][0])
+    end_idx = int(sliced_steps_pl["End index"][-1]) + 1
+    return sliced_steps_pl, initial_voltage, start_idx, end_idx
+
+
 class DataLoader:
     """
     Load time-series data with steps, or plain tabular data such as OCP curves.
@@ -492,7 +538,7 @@ class DataLoader:
         steps_pl = self._to_polars(steps)
 
         self._original_steps_pl = steps_pl
-        sliced_steps_pl, initial_voltage, start_idx, end_idx = self._apply_step_slice(
+        sliced_steps_pl, initial_voltage, start_idx, end_idx = _slice_steps(
             steps_pl, self._first_step, self._last_step
         )
         self._steps_pl = sliced_steps_pl
@@ -668,33 +714,6 @@ class DataLoader:
         elif isinstance(data, pd.DataFrame):
             return pl.from_pandas(data)
         return pl.DataFrame(data)
-
-    def _apply_step_slice(self, steps_pl: pl.DataFrame, first_step, last_step):
-        """Apply first_step/last_step to steps and return sliced steps, initial_voltage, start_idx, end_idx."""
-        if steps_pl.height == 0:
-            return steps_pl, None, 0, 0
-
-        first_step_idx = self._get_step(first_step, steps_pl, first=True)
-        last_step_idx = self._get_step(last_step, steps_pl, first=False)
-
-        if last_step_idx < first_step_idx:
-            raise ValueError(
-                f"last_step ({last_step_idx}) must not be less than "
-                f"first_step ({first_step_idx})"
-            )
-
-        sliced_steps_pl = steps_pl.slice(
-            first_step_idx, last_step_idx - first_step_idx + 1
-        )
-
-        if first_step_idx == 0:
-            initial_voltage = float(sliced_steps_pl["Start voltage [V]"][0])
-        else:
-            initial_voltage = float(steps_pl["End voltage [V]"][first_step_idx - 1])
-
-        start_idx = int(sliced_steps_pl["Start index"][0])
-        end_idx = int(sliced_steps_pl["End index"][-1]) + 1
-        return sliced_steps_pl, initial_voltage, start_idx, end_idx
 
     @staticmethod
     def _clip_steps_to_window(steps_pl, time_series_pl, start_idx, end_idx):
@@ -879,7 +898,7 @@ class DataLoader:
         self._original_time_series_pl = time_series_pl
         self._original_steps_pl = steps_pl
 
-        sliced_steps_pl, initial_voltage, start_idx, end_idx = self._apply_step_slice(
+        sliced_steps_pl, initial_voltage, start_idx, end_idx = _slice_steps(
             steps_pl, self._first_step, self._last_step
         )
         self._steps_pl = sliced_steps_pl
@@ -1505,6 +1524,13 @@ class DataLoader:
         if isinstance(step_param, int):
             return step_param
         if isinstance(step_param, str):
+            # Polars SQL's table functions (read_csv, read_parquet, ...) read files
+            # from disk. Matched anywhere, so neither quoting nor comments hide one.
+            if "read_" in step_param.lower():
+                raise ValueError(
+                    "A step query can only read the steps table; it can't call "
+                    f"read_* table functions: {step_param}"
+                )
             try:
                 steps_pl = (
                     all_steps
@@ -2310,18 +2336,9 @@ class DataLoader:
                 f"steps.height={n_steps}"
             )
 
-        sliced_steps_pl = steps_pl.slice(
-            first_step_idx, last_step_idx - first_step_idx + 1
+        sliced_steps_pl, initial_voltage, start_idx, end_idx = _slice_steps(
+            steps_pl, first_step_idx, last_step_idx
         )
-
-        # Compute initial voltage for the slice
-        if first_step_idx == 0:
-            initial_voltage = float(sliced_steps_pl["Start voltage [V]"][0])
-        else:
-            initial_voltage = float(steps_pl["End voltage [V]"][first_step_idx - 1])
-
-        start_idx = int(sliced_steps_pl["Start index"][0])
-        end_idx = int(sliced_steps_pl["End index"][-1]) + 1
         # Steps before this loader's own window are not in its table, so when none
         # in it moved charge the slice starts in this loader's own state.
         inherited = getattr(self, "_direction_override", _UNSET)

@@ -124,3 +124,6 @@ class _Plottable:
 
     def __getitem__(self, name: str) -> Any:
         return self._solution[name]
+
+    def _build_missing(self, names: list[str]) -> None:
+        self._solution._build_missing(names)

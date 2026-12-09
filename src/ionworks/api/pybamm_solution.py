@@ -98,9 +98,15 @@ class RemoteSpatialVariable:
         self.internal_boundaries = list(meta.get("internal_boundaries") or [])
         self._axis_names = [axis["name"] for axis in axes]
         self._points = [np.asarray(axis["points"], dtype=float) for axis in axes]
-        # As pybamm, ``*_dim_pts`` are the mesh edges, which plots span.
+        self._bases = [_basis(axis) for axis in axes]
+        # As pybamm, ``*_dim_pts`` are the points plots span: the mesh edges, or
+        # evenly spaced radii along a polynomial basis.
         self.first_dimension: str = axes[0]["name"]
-        self.first_dim_pts = np.asarray(axes[0]["edges"], dtype=float)
+        self.first_dim_pts = (
+            np.asarray(axes[0]["edges"], dtype=float)
+            if self._bases[0] is None
+            else self._bases[0].plot_points
+        )
         if self.dimensions == 2:
             self.second_dimension: str = axes[1]["name"]
             self.second_dim_pts = np.asarray(axes[1]["edges"], dtype=float)
@@ -120,13 +126,14 @@ class RemoteSpatialVariable:
         R: Any = None,
         fill_value: float = np.nan,
     ) -> np.ndarray:
-        """Interpolate the variable linearly at time(s) ``t`` and spatial points.
+        """Evaluate the variable at time(s) ``t`` and spatial points.
 
         As ``pybamm.ProcessedVariable.__call__``: a scalar coordinate drops its axis
-        and an array keeps it; with no spatial point given every mesh point is
-        returned, and an axis omitted beside a given one also carries pybamm's
-        extrapolated point past each end; values beyond the mesh are extrapolated
-        linearly to its edges and ``fill_value`` past them, and times after the end
+        and an array keeps it, every mesh point is returned when no spatial point is
+        given, and times after the end are ``fill_value``. A mesh axis interpolates
+        linearly, extrapolating to the mesh edges, and an omitted one carries
+        pybamm's extrapolated end points. A polynomial-basis axis evaluates the
+        polynomial, and an omitted one keeps its own points. Points past either
         are ``fill_value``.
 
         Parameters
@@ -172,8 +179,14 @@ class RemoteSpatialVariable:
         )
         # Last axis first, so dropping one leaves the earlier axes' indices intact.
         for axis in reversed(range(self.dimensions) if given else ()):
-            points, extended = _extend(self._points[axis], values, axis)
             name = self._axis_names[axis]
+            if self._bases[axis] is not None:
+                if name in given:
+                    values = self._bases[axis].evaluate(
+                        values, given[name], axis, fill_value
+                    )
+                continue
+            points, extended = _extend(self._points[axis], values, axis)
             if name not in given:
                 # pybamm keeps an omitted axis on its extrapolation points too, one
                 # past each end of the mesh, once any spatial point is given.
@@ -227,6 +240,20 @@ class _Readable:
         """Every variable read so far, by name, as ``pybamm.Solution.data``."""
         return {name: self[name].data for name in self._read}
 
+    @property
+    def termination(self) -> str:
+        """Why the last step here ended, worded as pybamm words it.
+
+        ``"final time"`` at its duration, ``"event: <name>"`` at a termination or one
+        of the model's own events, and ``"Event exceeded in initial conditions"`` for
+        a step already finished at its start.
+        """
+        steps = self._steps
+        if isinstance(steps, list):
+            steps = steps[-1]
+        root = self._root
+        return root._termination(range(len(root._step_segments()))[steps][-1])
+
     def __setstate__(self, state: dict[str, Any]) -> None:
         # Solutions pickled before ``_read`` existed have none.
         self.__dict__.update({"_read": {}, **state})
@@ -256,12 +283,22 @@ class _Readable:
         """
         import pybamm
 
-        if variables is not None:
-            names = [variables] if isinstance(variables, str) else variables
-            self._root._evaluate_missing(names)
         return pybamm.Solution.get_data_dict(
             self, variables, short_names, cycles_and_steps
         )
+
+    def _build_missing(self, names: list[str]) -> None:
+        """Evaluate every one of ``names`` not stored yet, in one server request.
+
+        pybamm's ``get_data_dict`` and ``QuickPlot`` call this before reading the
+        variables one by one.
+
+        Parameters
+        ----------
+        names : list of str
+            The variables about to be read.
+        """
+        self._root._evaluate_missing(names)
 
     def save_data(
         self,
@@ -424,6 +461,18 @@ class RemoteSolution(_Readable):
         the last of these, as in pybamm, so a run stopped early by its termination
         keeps its last cycle's rows but not the cycle. Defaults to the cycles that
         ran.
+    step_ends : list of list of dict, optional
+        pybamm's event name for each step's terminations, per cycle (see
+        ``_pybamm_ucp.step_ends``), for ``termination``. Without it a step's
+        termination is worded from what the server records.
+    next_starts : list of list of float or None, optional
+        When the scheduled step after each step starts, per cycle, in seconds from
+        the run's start (see ``_pybamm_ucp.next_starts``), to fold the rest padding
+        a step until then into that step, as pybamm does. Without it that rest is a
+        step of its own.
+    experiment_limits : dict, optional
+        The experiment's ``termination`` (see ``_pybamm_ucp.experiment_limits``),
+        for the run's ``termination`` when one of them stopped it.
     """
 
     def __init__(
@@ -442,6 +491,9 @@ class RemoteSolution(_Readable):
         inputs: dict[str, float] | None = None,
         save_at_cycles: int | list[int] | None = None,
         planned_cycles: int | None = None,
+        step_ends: list[list[dict[str, str]]] | None = None,
+        next_starts: list[list[float | None]] | None = None,
+        experiment_limits: dict[str, float] | None = None,
     ) -> None:
         self._root = self
         self._read: dict[str, None] = {}
@@ -459,6 +511,11 @@ class RemoteSolution(_Readable):
         self._inputs = inputs or {}
         self._save_at_cycles = save_at_cycles
         self._planned_cycles = planned_cycles
+        self._step_ends = step_ends
+        self._next_starts = next_starts
+        self._experiment_limits = experiment_limits or {}
+        #: What ended each stored step, as the server records it, by step count.
+        self._step_terminations: dict[int, str] | None = None
         self._columns: _Columns | None = None
         #: The solver failure the run stopped at, as ``(message,)`` once read, with
         #: ``(None,)`` for a run that did not stop at one.
@@ -659,6 +716,10 @@ class RemoteSolution(_Readable):
                 "_spatial_rows": {},
                 "_scalars": set(),
                 "_stopped_at": None,
+                "_step_ends": None,
+                "_next_starts": None,
+                "_experiment_limits": {},
+                "_step_terminations": None,
                 **state,
             }
         )
@@ -797,10 +858,13 @@ class RemoteSolution(_Readable):
             bounds = [0, len(stored)] if steps is None else _bounds(steps)
             rows = [slice(start, stop) for start, stop in pairwise(bounds)]
             if steps is not None and cycle is not None:
+                rows = self._fold_padding(rows, stored, cycle)
                 # A step belongs to the cycle it starts in.
                 self._cycle_steps = [
                     slice(start, stop)
-                    for start, stop in pairwise(_bounds(cycle[bounds[:-1]]))
+                    for start, stop in pairwise(
+                        _bounds(cycle[[step.start for step in rows]])
+                    )
                 ]
             self._skipped = _skipped_mask(stored, rows)
             if self._experiment:
@@ -817,6 +881,102 @@ class RemoteSolution(_Readable):
                 segments.append((step, times))
             self._segments = segments
         return self._segments
+
+    def _fold_padding(
+        self, rows: list[slice], stored: np.ndarray, cycle: np.ndarray
+    ) -> list[slice]:
+        """Each stored step's ``rows``, with its padding rest folded into it, as pybamm
+        rests until a scheduled step's start as part of the step before it.
+
+        The padding rest is the stored step after one followed by a scheduled step
+        that begins before that step's start; a step cut at the start has none. A
+        step finished at its start becomes its padding rest alone, as in pybamm.
+        """
+        if self._next_starts is None:
+            return rows
+        tolerance = _tolerance(stored)
+        skipped = _skipped_mask(stored, rows)
+        folded = []
+        cycles = pairwise(_bounds(cycle[[step.start for step in rows]]))
+        for number, (first, stop) in enumerate(cycles):
+            planned = (
+                self._next_starts[number] if number < len(self._next_starts) else []
+            )
+            k = first
+            for next_start in planned:
+                if k >= stop:
+                    break
+                step = rows[k]
+                if (
+                    next_start is not None
+                    and k + 1 < stop
+                    and stored[rows[k + 1].start] < next_start - tolerance
+                ):
+                    k += 1
+                    step = slice(
+                        rows[k].start if skipped[k - 1] else step.start, rows[k].stop
+                    )
+                folded.append(step)
+                k += 1
+            folded += rows[k:stop]
+        return folded
+
+    @property
+    def termination(self) -> str:
+        """Why the run ended, worded as pybamm words it: its last step's, or, for a
+        run an experiment ``termination`` stopped, ``"experiment time limit
+        reached"`` or ``"experiment voltage limit reached"``.
+        """
+        segments = self._step_segments()
+        # PyBaMM stops at a model event before checking experiment-wide limits.
+        if self._server_termination(len(segments) - 1).startswith("event: "):
+            return super().termination
+        limits = self._experiment_limits
+        # The stored clock can fall a rounding short of the limit it stopped at.
+        if "time" in limits and self._stored_t()[-1] >= limits["time"] * (1 - 1e-12):
+            return "experiment time limit reached"
+        if "voltage" in limits and self._cycle_steps:
+            # pybamm checks each cycle's lowest voltage, so only the last can be it.
+            last = self._cycle_steps[-1]
+            rows = slice(segments[last.start][0].start, segments[last.stop - 1][0].stop)
+            # A step skipped at its start has no voltage.
+            if np.nanmin(self._run_values("Voltage [V]")[rows]) <= limits["voltage"]:
+                return "experiment voltage limit reached"
+        return super().termination
+
+    def _server_termination(self, index: int) -> str:
+        """What ended stored step ``index``, as the server records it."""
+        if self._step_terminations is None:
+            steps = self._client.simulation.get_steps(self.simulation_id)
+            self._step_terminations = dict(
+                zip(steps[_STEP].to_list(), steps["Termination"].to_list(), strict=True)
+            )
+        rows = self._step_segments()[index][0]
+        # A step with its padding rest ends as the rest does.
+        return self._step_terminations[int(self._stored()[_STEP][rows.stop - 1])]
+
+    def _termination(self, index: int) -> str:
+        """Why stored step ``index`` ended, worded as pybamm words it."""
+        text = self._server_termination(index)
+        if text in ("Time limit reached", "Skipped (zero duration)"):
+            return "final time"
+        if text.startswith(("Skipped (event met at start)", "Initial event: ")):
+            return "Event exceeded in initial conditions"
+        if text.startswith("event: "):
+            # One of the model's own events, worded by pybamm already.
+            return text
+        ends = self._ends_of(index)
+        name = ends.get(text, ends.get(" ".join(text.split(" ", 2)[:2])))
+        return f"event: {name or text}"
+
+    def _ends_of(self, index: int) -> dict[str, str]:
+        """pybamm's names for stored step ``index``'s terminations, if known."""
+        for number, steps in enumerate(self._cycle_steps):
+            if steps.start <= index < steps.stop and self._step_ends is not None:
+                cycle = self._step_ends[number]
+                position = index - steps.start
+                return cycle[position] if position < len(cycle) else {}
+        return {}
 
     def _check_feasible(self) -> None:
         """Refuse, as pybamm's solve does, a cycle of several steps all finished at
@@ -882,8 +1042,11 @@ class RemoteSolution(_Readable):
         times."""
         every = self._step_segments()
         picked = self._picked(steps)
-        if self._period is None and (np.diff(picked) == 1).all():
-            return entries[..., every[picked[0]][0].start : every[picked[-1]][0].stop]
+        rows = [every[i][0] for i in picked]
+        # A step finished at its start, left out, leaves its row between its
+        # neighbours.
+        if self._period is None and all(a.stop == b.start for a, b in pairwise(rows)):
+            return entries[..., rows[0].start : rows[-1].stop]
         stored = self._stored_t()
         return np.concatenate(
             [
@@ -1830,6 +1993,73 @@ def _interp_axis(
         index[axis] = outside
         out[tuple(index)] = fill_value
     return out
+
+
+class _PolynomialBasis:
+    """An axis whose values are those of a polynomial through its points, as pybamm's
+    ``SymmetricPolynomialGalerkin1DSubMesh`` evaluates a solution along it.
+
+    Parameters
+    ----------
+    axis : dict
+        The axis, from the spatial-variable response.
+    """
+
+    def __init__(self, axis: dict[str, Any]) -> None:
+        import pybamm
+
+        edges = np.asarray(axis["edges"], dtype=float)
+        points = np.asarray(axis["points"], dtype=float)
+        r = pybamm.SpatialVariable(
+            axis["name"], domain=[axis["domain"]], coord_sys="spherical polar"
+        )
+        # n Gauss points and the surface make the nodes, and 2n and the surface the
+        # edges, so the edges' count rebuilds the mesh.
+        nodes = len(edges) // 2 + 1
+        mesh = pybamm.SymmetricPolynomialGalerkin1DSubMesh(
+            {r: {"min": 0.0, "max": float(edges[-1])}}, {axis["name"]: nodes}
+        )
+        self._basis = mesh.basis if len(points) == mesh.npts else mesh.edge_basis
+        self.plot_points: np.ndarray = mesh.plot_points
+
+    def evaluate(
+        self, values: np.ndarray, query: Any, axis: int, fill_value: float
+    ) -> np.ndarray:
+        """``values`` along ``axis`` at ``query``; a scalar drops the axis.
+
+        Parameters
+        ----------
+        values : numpy.ndarray
+            The values at the axis's points.
+        query : float or array-like
+            Points along the axis, in metres.
+        axis : int
+            The axis of ``values`` to evaluate along.
+        fill_value : float
+            Value past the axis's bounds.
+
+        Returns
+        -------
+        numpy.ndarray
+            The values at ``query``.
+        """
+        points = np.atleast_1d(np.asarray(query, dtype=float))
+        matrix = self._basis.matrix(points)
+        out = np.moveaxis(np.tensordot(matrix, values, axes=(1, axis)), 0, axis)
+        outside = (points < self._basis.bounds[0]) | (points > self._basis.bounds[1])
+        index: list[Any] = [slice(None)] * out.ndim
+        index[axis] = outside
+        out[tuple(index)] = fill_value
+        if np.ndim(query) == 0:
+            out = np.take(out, 0, axis=axis)
+        return out
+
+
+def _basis(axis: dict[str, Any]) -> _PolynomialBasis | None:
+    """The axis's polynomial basis, or None when it is interpolated linearly."""
+    if axis.get("basis", "linear") == "symmetric_polynomial":
+        return _PolynomialBasis(axis)
+    return None
 
 
 def _extend(points: np.ndarray, values: np.ndarray, axis: int) -> tuple:

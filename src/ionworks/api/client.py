@@ -45,6 +45,7 @@ from .optimization import OptimizationClient
 from .organization import OrganizationClient
 from .parameterized_model import ParameterizedModelClient
 from .pipeline import PipelineClient
+from .pipeline_template import PipelineTemplateClient
 from .planned_measurement import PlannedMeasurementClient
 from .project import ProjectClient
 from .protocol import ProtocolClient
@@ -349,21 +350,10 @@ class Client:
         org_header = (
             {"X-Organization-Id": self.organization_id} if self.organization_id else {}
         )
-        # When IONWORKS_INTERNAL_CLIENT is set, signal to the backend that
-        # storage redirect URLs should not be rewritten for external access —
-        # for co-located clients that reach storage directly. No effect against
-        # a hosted backend, where signed URLs already use a publicly resolvable
-        # host. (Header name must match the backend's INTERNAL_CLIENT_HEADER.)
-        internal_header = (
-            {"X-Ionworks-Internal-Client": "1"}
-            if os.getenv("IONWORKS_INTERNAL_CLIENT")
-            else {}
-        )
         self.session.headers.update(
             {
                 **auth_header,
                 **org_header,
-                **internal_header,
                 "Content-Type": "application/json",
                 "Accept": "application/json",
             }
@@ -375,6 +365,7 @@ class Client:
         # Initialize components
         self.job = JobClient(self)
         self.pipeline = PipelineClient(self)
+        self.pipeline_template = PipelineTemplateClient(self)
         self.cell_spec = CellSpecificationClient(self)
         self.cell_batch = CellBatchClient(self)
         self.cell_instance = CellInstanceClient(self)

@@ -6,7 +6,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .._types import NumberLike, ParameterValuesLike
-from ..base import BaseSchema
+from ..base import BaseSchema, _serialize_value
 
 
 class ProvenanceRecord(BaseModel):
@@ -233,7 +233,8 @@ class DirectEntry(BaseSchema):
         if self.pipeline_id is not None:
             config = {
                 "element_type": "entry",
-                "pipeline_id": self.pipeline_id,
+                # A template's S.Pipeline marker serializes to its wire form.
+                "pipeline_id": _serialize_value(self.pipeline_id),
             }
             if self.keep is not None:
                 config["keep"] = list(self.keep)
@@ -243,7 +244,8 @@ class DirectEntry(BaseSchema):
         if self.cell_spec_id is not None:
             config = {
                 "element_type": "entry",
-                "cell_spec_id": self.cell_spec_id,
+                # A template's S.CellSpec marker serializes to its wire form.
+                "cell_spec_id": _serialize_value(self.cell_spec_id),
                 "mapping": dict(self.mapping),
             }
             if self.source is not None:

@@ -77,6 +77,7 @@ from .results import (
     ValidationResult,
     from_config,
 )
+from .templates import Slot, has_slots, template_config
 from .validation import Validation
 
 # Alias so ``iws.optimizers`` is available as a top-level accessor.
@@ -139,9 +140,12 @@ __all__ = [
     "ParameterEstimatorResult",
     "PassthroughResult",
     "Pipeline",
+    "has_slots",
+    "template_config",
     "PosteriorResult",
     "RegressionResult",
     "SensitivityResult",
+    "Slot",
     "SobolSensitivity",
     "TimeSeriesSpec",
     "Validation",

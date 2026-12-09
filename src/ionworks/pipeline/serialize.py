@@ -62,8 +62,13 @@ def serialize_parameter_value(name: str = "", value: Any = None) -> Any:
         raise ValueError(
             f"Parameter '{name}' is set to None. Give it a value, or omit the key."
         )
+    from .templates import _MARKERS  # templates imports this module
+
     if isinstance(value, dict):
         return value
+    # A template marker is filled in when the template is rendered.
+    if isinstance(value, _MARKERS):
+        return value.to_config()
     if isinstance(value, pybamm.Scalar):
         return float(value.value)
     # A pybamm.Symbol is callable too but serialises directly; only trace a raw

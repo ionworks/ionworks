@@ -12,6 +12,21 @@ Release notes for the packages `ionworks` replaces are kept in the docs:
 
 <!-- New release sections are prepended below by the release-packages skill. -->
 
+## [0.8.0] - 2026-12-09
+
+### Added
+- Pipeline templates: mark values to fill in a pipeline with `ionworks.pipeline.Slot` (`Scalar`, `Measurement`, `Model`, `Pipeline`, `CellSpec`, `each`) and store it with `client.pipeline_template`; anyone in the project can then run it from Studio (#2176)
+- `DEOptions(steady_state=...)` replaces population members as results arrive; on by default, and `False` waits for whole generations, which a seed reproduces exactly (#3044)
+- `ionworks.pybamm` runs pybamm's `CustomTermination`, `CustomStepExplicit` and `CustomStepImplicit`, which were refused (#3037)
+
+### Changed
+- `ionworks.pybamm` runs stop at the model's own events, as a local solve does; an experiment widens the voltage cut-offs by 1 V, as pybamm does, and the dropped-events warning is gone (#3113)
+- `sol.termination`, and each cycle's and step's, is worded as pybamm words it (#3113)
+- Requires `pybamm>=26.12.0.0`; `RemoteSolution` evaluates particle variables on pybamm 26.12's polynomial particle mesh rather than interpolating linearly (#3148)
+
+### Fixed
+- A padding rest before a scheduled step is folded into the step before it, as pybamm does, so `cycle.steps` and their terminations match a local solve (#3147)
+
 ## [0.7.0] - 2026-12-03
 
 ### Breaking changes

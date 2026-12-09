@@ -1,11 +1,21 @@
 """Base classes for ionworks.pipeline."""
 
-from typing import Any, NoReturn
+from typing import Any, Literal, NoReturn, get_origin
 
 import pybamm
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from .serialize import serialize_parameter_value, serialize_parameters
+
+try:  # Python 3.14+: annotations are lazy, so ask for them without evaluating.
+    from annotationlib import Format, get_annotations
+
+    def _own_annotations(cls) -> dict:
+        """A class's own (unevaluated where unresolvable) field annotations."""
+        return get_annotations(cls, format=Format.FORWARDREF)
+
+except ImportError:
+    from inspect import get_annotations as _own_annotations
 
 
 def _get_element_type(comp: Any) -> str | None:
@@ -105,6 +115,35 @@ def _serialize_value(value):
     )
 
 
+def _is_literal_annotation(annotation: Any) -> bool:
+    """Whether a field annotation is a bare ``Literal[...]`` discriminator tag.
+
+    Handles both a resolved ``typing.Literal`` object and the unresolved
+    string form a module gets under ``from __future__ import annotations``.
+    """
+    annotation = getattr(annotation, "__forward_arg__", annotation)
+    if isinstance(annotation, str):
+        stripped = annotation.strip()
+        return stripped.startswith(("Literal[", "typing.Literal[", "te.Literal["))
+    return get_origin(annotation) is Literal
+
+
+def _pass_through_slots(cls, value, handler):
+    """Validate ``value``, unless it fails only because it holds a template marker.
+
+    A container holding a marker is passed through whole, real values included.
+    """
+    from .templates import contains_slot  # imports this module
+
+    # Only walk for markers once validation fails, so large data arrays aren't.
+    try:
+        return handler(value)
+    except ValidationError:
+        if contains_slot(value):
+            return value
+        raise
+
+
 def reject_runtime_object(value: Any, field_name: str, expected: str) -> NoReturn:
     """Reject a value that is neither a config dict nor a schema instance.
 
@@ -172,6 +211,29 @@ class BaseSchema(BaseModel):
     # field happens to be named "data" too: they are already the wrapper, so
     # re-applying the bare-DataFrame convention would nest it a second time.
     _wrap_bare_dataframe: bool = True
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        """Let template slot markers through every field but ``Literal`` tags.
+
+        Per subclass because pydantic rejects a wrap validator on a discriminator
+        field, which here is always a bare ``Literal``.
+        """
+        super().__init_subclass__(**kwargs)
+        field_names = {
+            name
+            for name, info in (getattr(cls, "model_fields", None) or {}).items()
+            if not _is_literal_annotation(info.annotation)
+        }
+        # This subclass's own new fields aren't in the inherited model_fields
+        # yet, so also read them straight from its (possibly string) annotations.
+        for name, annotation in _own_annotations(cls).items():
+            if not name.startswith("_") and not _is_literal_annotation(annotation):
+                field_names.add(name)
+        if not field_names:
+            return
+        cls._slots_v = field_validator(
+            *sorted(field_names), mode="wrap", check_fields=False
+        )(classmethod(_pass_through_slots))
 
     def to_config(self) -> dict:
         """Build the dict you submit through ``ionworks.api``.
