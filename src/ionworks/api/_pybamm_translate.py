@@ -28,51 +28,23 @@ _FAMILIES = ("lithium_ion", "equivalent_circuit")
 _FAMILY_PREFIX = "pybamm.models.full_battery_models."
 
 
-def check_model_family(
-    model: pybamm.BaseModel, experiment: pybamm.Experiment | None = None
-) -> None:
+def check_model_family(model: pybamm.BaseModel) -> None:
     """Refuse a model from a pybamm chemistry family Ionworks does not run yet.
 
     A subclass is refused when any class it builds on belongs to such a family, as
     ``pybamm.sodium_ion.BasicDFN`` does although it extends the lithium-ion base.
 
-    An equivalent-circuit model runs only unedited, rebuilt on the server from its
-    options; pybamm cannot yet reload one sent whole. It runs only without an
-    experiment, which the protocol engine does not yet run one under.
-
     Parameters
     ----------
     model : pybamm.BaseModel
         The model passed to the simulation.
-    experiment : pybamm.Experiment, optional
-        The simulation's experiment, if any.
 
     Raises
     ------
     NotImplementedError
         If the model is, for example, a ``pybamm.lead_acid`` or
-        ``pybamm.sodium_ion`` model, or an equivalent-circuit model subclassed,
-        edited after construction or run with an experiment.
+        ``pybamm.sodium_ion`` model.
     """
-    import pybamm
-
-    if isinstance(model, pybamm.equivalent_circuit.Thevenin) and experiment is not None:
-        raise NotImplementedError(
-            f"{_POC_LIMIT} equivalent-circuit models only in a solve without an "
-            "experiment for now. Solve with t_eval and a "
-            "'Current function [A]', or run it locally with "
-            "ionworks.pybamm.configure(local=True)."
-        )
-    if isinstance(model, pybamm.equivalent_circuit.Thevenin) and (
-        model_config(model) is None
-    ):
-        raise NotImplementedError(
-            f"{_POC_LIMIT} equivalent-circuit models only as a built-in "
-            "pybamm.equivalent_circuit.Thevenin, with any options; this one is a "
-            "subclass or was edited after construction (variables, equations, "
-            "conditions or events). Run it locally with "
-            "ionworks.pybamm.configure(local=True)."
-        )
     for cls in type(model).__mro__:
         if not cls.__module__.startswith(_FAMILY_PREFIX):
             continue

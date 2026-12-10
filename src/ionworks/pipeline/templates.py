@@ -9,6 +9,8 @@ import re
 from typing import Annotated, Any, ClassVar, Literal
 from uuid import uuid4
 
+import pybamm
+from pybamm.parameters.parameter_values import ParameterNameParser
 import pydantic
 
 from . import base
@@ -198,6 +200,60 @@ class _Item:
         """The voltage this measurement's data starts at, as ``Measurement``'s."""
         return _DataValue(self, "initial_voltage")
 
+    def parameter(self, name: str) -> "_ItemParameter":
+        """This measurement's own copy of fitted parameter ``name``.
+
+        Use it as a value in the objective's ``parameters``, and declare the
+        parameter with ``S.per_item`` in the ``DataFit``'s ``parameters``. Each
+        selected measurement then fits its own value, named as ``item_parameter_name``
+        names it.
+
+        Examples
+        --------
+        >>> h = "Total heat transfer coefficient [W.m-2.K-1]"
+        >>> S.each(runs, lambda m: obj(m, parameters={h: m.parameter(h)}))
+        """
+        return _ItemParameter(name)
+
+
+@dataclass(eq=False)
+class _ItemParameter:
+    """A reference to one item's copy of a per-item fitted parameter."""
+
+    name: str
+    _scope: str | None = field(default_factory=_EACH_SCOPE.get, init=False, repr=False)
+
+    def to_config(self) -> dict:
+        """Serialize to a ``$parameter`` marker naming the parameter."""
+        return {"$parameter": self.name, "_scope": self._scope}
+
+
+@dataclass(eq=False)
+class _PerItem:
+    """A fitted parameter declared once per selected measurement."""
+
+    measurement: Measurement
+    value: Any
+
+    def to_config(self) -> dict:
+        """Serialize to a ``$per_item`` marker ``template_config`` resolves."""
+        return {
+            "$per_item": self.measurement.to_config(),
+            "value": _serialize_value(self.value),
+        }
+
+
+def item_parameter_name(name: str, item: str) -> str:
+    """The name one item's copy of a per-item parameter is fitted under.
+
+    The item's objective key goes before any trailing units, so
+    ``"h [W.m-2.K-1]"`` for item ``"runs_2"`` is ``"h (runs_2) [W.m-2.K-1]"``.
+    """
+    base, sep, units = name.rpartition(" [")
+    if sep and units.endswith("]"):
+        return f"{base} ({item}) [{units}"
+    return f"{name} ({item})"
+
 
 #: Values a template can read from a measurement's data when it runs.
 DATA_VALUES = ("initial_voltage",)
@@ -230,7 +286,18 @@ class _Each:
         }
 
 
-_MARKERS = (Scalar, Measurement, Model, Pipeline, CellSpec, _Item, _Each, _DataValue)
+_MARKERS = (
+    Scalar,
+    Measurement,
+    Model,
+    Pipeline,
+    CellSpec,
+    _Item,
+    _Each,
+    _DataValue,
+    _ItemParameter,
+    _PerItem,
+)
 
 
 #: Element types that can't hold a marker.
@@ -285,7 +352,8 @@ def _each(measurement: Measurement, fn: Callable[[Any], Any]) -> _Each:
     ``fn`` is an error, as is repeating one measurement in two ``S.each``.
 
     The placeholder's ``initial_voltage`` is each measurement's starting voltage,
-    read from its data.
+    read from its data, and ``parameter(name)`` is each measurement's own copy of a
+    fitted parameter declared with ``S.per_item``.
 
     Examples
     --------
@@ -322,6 +390,59 @@ def _each(measurement: Measurement, fn: Callable[[Any], Any]) -> _Each:
     return _Each(measurement, value)
 
 
+def _per_item(measurement: Measurement, parameter: Any) -> _PerItem:
+    """Fit ``parameter`` separately for each selected measurement.
+
+    Parameters
+    ----------
+    measurement : Measurement
+        The ``S.Measurement(..., multiple=True)`` an ``S.each`` repeats over.
+    parameter : Parameter
+        The fitted parameter, e.g. ``iws.Parameter(name, initial_value=...,
+        bounds=...)``. Its ``S.Scalar`` slots, if any, are shared by every item.
+
+    Returns
+    -------
+    marker
+        A marker used as a value in a ``DataFit``'s ``parameters``, under the
+        parameter's name. When the template runs it becomes one parameter per
+        selected measurement, named by ``item_parameter_name``, which the item
+        objectives reference through ``m.parameter(name)``.
+
+    Notes
+    -----
+    Every per-item parameter declared must be referenced by the measurement's
+    ``S.each`` objective, and every ``m.parameter(name)`` must be declared. An
+    indexed name such as ``"X (1)"`` can't be fitted per item.
+
+    Examples
+    --------
+    Fit one diffusivity across several discharges, with a heat transfer coefficient
+    per discharge:
+
+    >>> h = "Total heat transfer coefficient [W.m-2.K-1]"
+    >>> runs = S.Measurement("Discharges", multiple=True)
+    >>> fit = iws.DataFit(
+    ...     objectives=S.each(
+    ...         runs,
+    ...         lambda m: iws.objectives.CurrentDriven(
+    ...             m, options={"model": "SPMe"}, parameters={h: m.parameter(h)}
+    ...         ),
+    ...     ),
+    ...     parameters={
+    ...         D: iws.Parameter(D, initial_value=1e-14, bounds=(1e-15, 1e-13)),
+    ...         h: S.per_item(runs, iws.Parameter(h, initial_value=10, bounds=(1, 100))),
+    ...     },
+    ... )
+    """
+    if not (isinstance(measurement, Measurement) and measurement.multiple):
+        raise ValueError(
+            "S.per_item fits per item of a S.Measurement(..., multiple=True); got "
+            f"{measurement!r}"
+        )
+    return _PerItem(measurement, parameter)
+
+
 class Slot:
     """Namespace for the markers that make a pipeline a template."""
 
@@ -331,6 +452,7 @@ class Slot:
     Pipeline = Pipeline
     CellSpec = CellSpec
     each = staticmethod(_each)
+    per_item = staticmethod(_per_item)
 
 
 def _slug(label: str) -> str:
@@ -447,6 +569,20 @@ def _collect(pipeline: dict) -> tuple[dict, dict]:
                     "values from the S.each item"
                 )
             return {"$data": key, "value": node["value"]}
+        if "$parameter" in node:
+            if each is None or node["_scope"] != each[2]:
+                raise ValueError(
+                    f"m.parameter({node['$parameter']!r}) is used outside its S.each "
+                    f"at '{'/'.join(map(str, path))}'"
+                )
+            return {"$parameter": node["$parameter"]}
+        if "$per_item" in node:
+            if each is not None:
+                raise ValueError("S.per_item belongs in a DataFit's parameters")
+            m = node["$per_item"]
+            key = claim(m, _slug(m["$measurement"]["label"]), slots, path)
+            # Path as if unwrapped, so its scalars are labelled by the parameter.
+            return {"$per_item": key, "value": walk(node["value"], path, None)}
         if "$each" in node:
             if each is not None:
                 raise ValueError("S.each cannot be nested inside another S.each")
@@ -519,7 +655,14 @@ _RAW_MARKER_KEYS = frozenset(
     {"$scalar", "$measurement", "$model", "$pipeline", "$cell_spec"}
 )
 #: Keys of a marker, before or after collection.
-_MARKER_KEYS = _RAW_MARKER_KEYS | {"$each", "$slot", "$item", "$data"}
+_MARKER_KEYS = _RAW_MARKER_KEYS | {
+    "$each",
+    "$slot",
+    "$item",
+    "$data",
+    "$parameter",
+    "$per_item",
+}
 
 
 def has_slots(value: Any) -> bool:
@@ -630,7 +773,10 @@ def validate_template(config: dict) -> dict[str, dict]:
         If there are no slots, a slot spec is malformed, the pipeline has no
         ``elements`` mapping, a marker is malformed, unresolved, names an undeclared
         slot or one of the wrong kind, or sits in the wrong place relative to
-        ``$each``, or a declared slot is never referenced.
+        ``$each``, a declared slot is never referenced, a per-item parameter is
+        declared outside a fit's parameters, referenced but not declared in its
+        element, declared but not referenced, given a prior in the fit's ``priors``,
+        or has an indexed name such as ``"X (1)"``.
     """
     slots, pipeline = config.get("slots"), config.get("pipeline")
     if not isinstance(slots, dict):
@@ -661,13 +807,79 @@ def validate_template(config: dict) -> dict[str, dict]:
         return specs[key]
 
     used: set = set()
+    # (element, slot, parameter name) of each per-item parameter declared, and
+    # referenced.
+    declared: set = set()
+    referenced: set = set()
 
-    def walk(node, each: str | None):
+    def walk(node, each: str | None, path: tuple = ()):
         if isinstance(node, list):
-            for v in node:
-                walk(v, each)
+            for i, v in enumerate(node):
+                walk(v, each, (*path, i))
             return
         if not isinstance(node, dict):
+            return
+        if "$parameter" in node:
+            ref = node["$parameter"]
+            if set(node) != {"$parameter"} or not isinstance(ref, str):
+                raise TemplateFillError(
+                    f"A $parameter marker must be only a parameter name; got {node!r}"
+                )
+            if each is None:
+                raise TemplateFillError(
+                    f"{{'$parameter': {ref!r}}} must sit inside an $each value"
+                )
+            # An objective's parameters read "X (1)" as index 1 of an array X.
+            indexed = [
+                n
+                for n in (path[-1] if path else None, ref)
+                if isinstance(n, str) and ParameterNameParser.parse_indexed(n)
+            ]
+            if indexed:
+                raise TemplateFillError(
+                    f"Per-item parameter '{indexed[0]}' has an indexed name, which an "
+                    "objective's parameters can't take; rename it without the "
+                    "trailing '(<number>)'",
+                    each,
+                )
+            referenced.add((path[1] if len(path) > 1 else None, each, ref))
+            return
+        if "$per_item" in node:
+            key = node["$per_item"]
+            spec = spec_of(key, "$per_item")
+            if set(node) != {"$per_item", "value"} or not isinstance(
+                node["value"], dict
+            ):
+                raise TemplateFillError(
+                    f"$per_item over '{key}' needs exactly a parameter 'value'", key
+                )
+            if not spec.get("multiple"):
+                raise TemplateFillError(
+                    f"$per_item over '{key}', which must be a multiple measurement "
+                    "slot",
+                    key,
+                )
+            # Only a fit's parameters, at elements/<element>/parameters/<name>.
+            in_fit = len(path) == 4 and path[::2] == ("elements", "parameters")
+            element = pipeline["elements"].get(path[1]) if in_fit else None
+            if not isinstance(element, dict) or element.get("element_type") not in (
+                "data_fit",
+                "array_data_fit",
+            ):
+                raise TemplateFillError(
+                    f"$per_item over '{key}' must be a value in a fit's parameters",
+                    key,
+                )
+            priors = element.get("priors")
+            if isinstance(priors, dict) and path[3] in priors:
+                raise TemplateFillError(
+                    f"Per-item parameter '{path[3]}' has a prior in the fit's priors, "
+                    "which would not reach its per-item copies; set the prior on the "
+                    "parameter itself",
+                    key,
+                )
+            declared.add((path[1], key, path[3]))
+            walk(node["value"], None, (*path, "value"))
             return
         if len(node) > 1 and node.keys() & {"$slot", "$item"}:
             raise TemplateFillError(
@@ -737,17 +949,29 @@ def validate_template(config: dict) -> dict[str, dict]:
                     f"$each over '{key}' needs exactly a 'value' to repeat per item",
                     key,
                 )
-            walk(node["value"], key)
+            walk(node["value"], key, (*path, "value"))
             return
         if node.keys() & _RAW_MARKER_KEYS:
             raise TemplateFillError(
                 "The pipeline holds an unresolved slot marker; build the template "
                 "with template_config(pipeline)"
             )
-        for v in node.values():
-            walk(v, each)
+        for k, v in node.items():
+            walk(v, each, (*path, k))
 
     walk(pipeline, None)
+    for element, key, name in referenced - declared:
+        raise TemplateFillError(
+            f"Per-item parameter '{name}' of '{key}' is used but not declared; add "
+            f"it to the parameters of element '{element}' with S.per_item",
+            key,
+        )
+    for element, key, name in declared - referenced:
+        raise TemplateFillError(
+            f"Per-item parameter '{name}' of '{key}' is declared but no '{key}' "
+            f"objective of element '{element}' uses it",
+            key,
+        )
     for key, spec in specs.items():
         unused = [
             f"{key}/{k}" for k in spec.get("item_slots") or {} if (key, k) not in used
@@ -911,6 +1135,11 @@ def validate_fills(slots: dict[str, dict], fills: dict) -> dict:
     return out
 
 
+def _item_keys(key: str, fill: list) -> list[str]:
+    """The objective key of each item of a multiple measurement slot's fill."""
+    return [f"{key}_{i + 1}" for i in range(len(fill))]
+
+
 def _render_measurement(spec: dict, fill: dict) -> dict:
     """Render one measurement fill to its ``{"data", "options"}`` wire form."""
     opts = dict(spec.get("options") or {})
@@ -936,7 +1165,9 @@ def substitute(
     ----------
     pipeline : dict
         A template's ``pipeline`` config, holding ``$slot``/``$each``/``$item``
-        markers.
+        markers. A ``$per_item`` parameter becomes one parameter per selected
+        measurement, and each item's ``$parameter`` reference that item's copy, both
+        named by ``item_parameter_name``.
     slots : dict
         Mapping of slot key to spec, as in the template's ``slots``.
     fills : dict
@@ -961,7 +1192,8 @@ def substitute(
     ------
     TemplateFillError
         If a marker names a slot the template doesn't declare or that has no fill,
-        or a model or data value has no resolver or fails to resolve.
+        a model or data value has no resolver or fails to resolve, or a per-item
+        parameter's rendered name is already taken.
     """
     models: dict[str, dict] = {}
 
@@ -999,11 +1231,14 @@ def substitute(
             raise TemplateFillError(f"{name} could not be read from its data", key)
         return v
 
-    def walk(node, it=None, it_spec=None, it_key=None):
+    def walk(node, it=None, it_spec=None, it_key=None, it_tag=None):
         if isinstance(node, list):
-            return [walk(v, it, it_spec, it_key) for v in node]
+            return [walk(v, it, it_spec, it_key, it_tag) for v in node]
         if not isinstance(node, dict):
             return node
+        if "$parameter" in node:
+            name = item_parameter_name(node["$parameter"], it_tag)
+            return _serialize_value(pybamm.Parameter(name))
         if set(node) == {"$slot"}:
             key = node["$slot"]
             if key == "$it":
@@ -1030,9 +1265,24 @@ def substitute(
             key = node["$each"]
             spec, fill = get(key)
             return {
-                f"{key}_{i + 1}": walk(node["value"], item, spec, key)
-                for i, item in enumerate(fill)
+                tag: walk(node["value"], item, spec, key, tag)
+                for tag, item in zip(_item_keys(key, fill), fill, strict=True)
             }
-        return {k: walk(v, it, it_spec, it_key) for k, v in node.items()}
+        out = {}
+        for k, v in node.items():
+            if not (isinstance(v, dict) and "$per_item" in v):
+                out[k] = walk(v, it, it_spec, it_key, it_tag)
+                continue
+            slot = v["$per_item"]
+            _, fill = get(slot)
+            for tag in _item_keys(slot, fill):
+                name = item_parameter_name(k, tag)
+                if name in node or name in out:
+                    raise TemplateFillError(
+                        f"Two parameters are both named '{name}'; rename one of them",
+                        slot,
+                    )
+                out[name] = walk(v["value"])
+        return out
 
     return walk(pipeline)

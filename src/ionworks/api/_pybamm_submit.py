@@ -301,7 +301,7 @@ def _check_simulation(simulation: pybamm.Simulation) -> None:
     """
     experiment = getattr(simulation, "experiment", None)
     model = simulation._unprocessed_model
-    translate.check_model_family(model, experiment)
+    translate.check_model_family(model)
     if experiment is not None:
         ucp.check_steps(experiment)
     translate.check_serialisable_submeshes(simulation)

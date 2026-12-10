@@ -107,12 +107,28 @@ class _ObjectiveOptions(BaseSchema):
     _emit_type: bool = False
     _only_set_fields: bool = True
 
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_parameterized_model_id(cls, data):  # noqa: ANN001, ANN206
+        """Point a ``parameterized_model_id`` at ``model_id``, which replaced it."""
+        if isinstance(data, dict) and "parameterized_model_id" in data:
+            raise ValueError(
+                "Objectives don't take 'parameterized_model_id'. Name the stored "
+                "model with model_id instead: a parameterized model's model_id "
+                "field gives it."
+            )
+        return data
+
 
 _MODEL_DESC = "Battery model to fit (a model schema, config dict, or model)."
-_PARAM_MODEL_ID_DESC = (
-    "ID of a platform-stored parameterized model to fit against, as an "
-    "alternative to ``model`` (Studio sends this; resolved at job time)."
+_MODEL_ID_DESC = (
+    "ID of a model stored on the platform to fit against, as an alternative to "
+    "``model``. The fit uses the model and its saved simulation settings. The "
+    "platform resolves it when the job runs; a config run locally needs ``model`` "
+    "instead."
 )
+#: The options that can each give a simulation objective its model.
+_MODEL_KEYS = ("model", "model_id")
 _SIM_KWARGS_DESC = "Keyword arguments forwarded to the simulation."
 _OBJ_VARS_DESC = "Model output variables compared against the data."
 _GITT_DESC = "Whether the data is a GITT/pulse measurement."
@@ -122,9 +138,7 @@ class EISOptions(_ObjectiveOptions):
     """Options for an :class:`EIS` objective."""
 
     model: Any | None = Field(default=None, description=_MODEL_DESC)  # noqa: ANN401
-    parameterized_model_id: str | None = Field(
-        default=None, description=_PARAM_MODEL_ID_DESC
-    )
+    model_id: str | None = Field(default=None, description=_MODEL_ID_DESC)
     simulation_kwargs: dict[str, Any] | None = Field(
         default=None,
         description=(
@@ -141,9 +155,7 @@ class CalendarAgeingOptions(_ObjectiveOptions):
     """Options for a :class:`CalendarAgeing` objective."""
 
     model: Any | None = Field(default=None, description=_MODEL_DESC)  # noqa: ANN401
-    parameterized_model_id: str | None = Field(
-        default=None, description=_PARAM_MODEL_ID_DESC
-    )
+    model_id: str | None = Field(default=None, description=_MODEL_ID_DESC)
     modes: list[Literal["LLI [%]", "LAM_ne [%]", "LAM_pe [%]"]] | None = Field(
         default=None,
         description="Degradation modes to fit. Defaults to ['LLI [%]'].",
@@ -163,9 +175,7 @@ class CurrentDrivenOptions(_ObjectiveOptions):
     """Options for a :class:`CurrentDriven` objective."""
 
     model: Any | None = Field(default=None, description=_MODEL_DESC)  # noqa: ANN401
-    parameterized_model_id: str | None = Field(
-        default=None, description=_PARAM_MODEL_ID_DESC
-    )
+    model_id: str | None = Field(default=None, description=_MODEL_ID_DESC)
     independent_variable: Literal["time", "voltage"] = Field(
         default="time",
         alias="independent variable",
@@ -205,9 +215,7 @@ class CycleAgeingOptions(_ObjectiveOptions):
     """Options for a :class:`CycleAgeing` objective."""
 
     model: Any | None = Field(default=None, description=_MODEL_DESC)  # noqa: ANN401
-    parameterized_model_id: str | None = Field(
-        default=None, description=_PARAM_MODEL_ID_DESC
-    )
+    model_id: str | None = Field(default=None, description=_MODEL_ID_DESC)
     experiment: Any | None = Field(  # noqa: ANN401
         default=None,
         description=(
@@ -649,22 +657,18 @@ class FittingObjective(BaseObjective):
 
 
 class SimulationObjective(FittingObjective):
-    """Shared base for objectives that run a pybamm simulation and compare
-    the output to measured data.
+    """Base for objectives that compare a pybamm simulation to measured data.
 
-    Subclasses such as ``CurrentDriven``, ``CalendarAgeing``,
-    ``CycleAgeing``, and ``EIS`` inherit from here. The arguments are the same as
-    ``FittingObjective`` — pick a concrete subclass that matches your
-    experiment.
+    Use a concrete subclass (``CurrentDriven``, ``CalendarAgeing``, ``CycleAgeing``,
+    ``EIS``); the arguments are those of ``FittingObjective``.
 
-    Every subclass needs a model to fit against, given either as
-    ``options={"model": ...}`` or, for a model stored on the platform, as
-    ``options={"parameterized_model_id": ...}``. Construction fails without one.
+    Each needs a model, as ``options={"model": ...}`` or, for a model stored on the
+    platform, ``options={"model_id": ...}``.
     """
 
     @model_validator(mode="after")
     def _require_a_model(self):
-        """Reject an objective that names no model, by either accepted route."""
+        """Require exactly one of the options in ``_MODEL_KEYS``."""
         options = self.options
         # ``options`` is a typed ``*Options`` bag on the concrete subclasses and a
         # plain dict on the base; normalise to a dict to read the model keys.
@@ -673,11 +677,17 @@ class SimulationObjective(FittingObjective):
             if isinstance(options, dict)
             else (options.model_dump() if options else {})
         )
-        if data.get("model") is None and not data.get("parameterized_model_id"):
+        named = [k for k in _MODEL_KEYS if data.get(k) not in (None, "")]
+        if not named:
             raise ValueError(
                 f"{type(self).__name__} needs a model to fit against. Pass "
                 'options={"model": <pybamm model>}, or a stored model with '
-                'options={"parameterized_model_id": <id>}.'
+                'options={"model_id": <id>}.'
+            )
+        if len(named) > 1:
+            raise ValueError(
+                f"{type(self).__name__} names its model by "
+                f"{' and '.join(repr(k) for k in named)}; give one."
             )
         return self
 

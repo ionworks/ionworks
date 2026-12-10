@@ -12,6 +12,19 @@ Release notes for the packages `ionworks` replaces are kept in the docs:
 
 <!-- New release sections are prepended below by the release-packages skill. -->
 
+## [0.9.0] - 2026-12-10
+
+### Breaking changes
+- `CurrentDriven`, `CalendarAgeing`, `CycleAgeing` and `EIS` name a stored model with `options={"model_id": ...}`; `parameterized_model_id` now raises, so pass the parameterized model's `model_id` field instead (#3149)
+
+### Added
+- `ionworks.pybamm` runs a `pybamm.equivalent_circuit.Thevenin` model with a `pybamm.Experiment`, which was refused (#3162)
+- `ionworks.pybamm` runs an edited or subclassed `Thevenin` model by uploading it whole, which was refused (#3168)
+- Templates fit a parameter separately per measurement: `m.parameter(name)` inside `S.each`, and `S.per_item(measurement, parameter)` in the fit's `parameters` (#3120)
+
+### Changed
+- An objective given both `model` and `model_id` is rejected when it is built (#3149)
+
 ## [0.8.0] - 2026-12-09
 
 ### Added
