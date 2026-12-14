@@ -103,8 +103,8 @@ def submit(
         direction=direction,
         t_interp=t_interp,
     )
-    _check_initial_soc(initial_soc)
     _check_simulation(simulation)
+    _check_initial_soc(initial_soc, simulation._unprocessed_model)
     prepared = _prepare(
         client,
         run,
@@ -143,10 +143,10 @@ def submit_batch(
     """
     if not runs:
         return []
-    for run in runs:
-        _check_initial_soc(run.initial_soc)
     for simulation in {id(r.simulation): r.simulation for r in runs}.values():
         _check_simulation(simulation)
+    for run in runs:
+        _check_initial_soc(run.initial_soc, run.simulation._unprocessed_model)
     project_id = cast(str, resolve_project_id(client, project_id))
     # A sweep repeats one simulation: resolve its model and parameters once.
     distinct = {_part_key(r): r for r in runs}
@@ -269,13 +269,15 @@ def _model_part(client: Any, run: Run, project_id: str) -> _ModelPart:
     """Resolve a run's model, parameter set and numerics, refusing what cannot run."""
     simulation = run.simulation
     model = simulation._unprocessed_model
-    if translate.model_config(model) is None:
+    structure = translate.model_structure(model)
+    config = translate.model_config(model, structure)
+    if config is None:
         model = translate.carrying_discretisation(model, simulation)
     settings = translate.simulation_settings(simulation, run.solver, model)
     _check_pybamm_version(client)
     # Stored with its input parameters; the inputs travel as design parameters.
     parameters = translate.parameters_json(_run_values(run))
-    model_id = _model_id(client, model, project_id)
+    model_id = _model_id(client, model, project_id, structure, config)
     return _ModelPart(
         {
             "model_id": model_id,
@@ -319,13 +321,14 @@ def _run_values(run: Run) -> pybamm.ParameterValues:
     return simulation._unprocessed_parameter_values
 
 
-def _check_initial_soc(initial_soc: object) -> None:
+def _check_initial_soc(initial_soc: object, model: pybamm.BaseModel) -> None:
     """Refuse an ``initial_soc`` pybamm would not read, before anything is uploaded.
 
     Raises
     ------
     NotImplementedError
-        If ``initial_soc`` is neither None, a number nor a string.
+        If ``initial_soc`` is neither None, a number nor a string, or is given for a
+        model pybamm sets no SOC on (see ``_pybamm_translate.sets_soc``).
     ValueError
         If it is a string that is not a voltage such as ``"4.0 V"``, as in pybamm.
     """
@@ -335,6 +338,11 @@ def _check_initial_soc(initial_soc: object) -> None:
         raise NotImplementedError(
             f"{translate._POC_LIMIT} a numeric initial_soc (a fraction between 0 "
             f"and 1) or a voltage such as '4.0 V'; got {initial_soc!r}."
+        )
+    if initial_soc is not None and not translate.sets_soc(model):
+        raise NotImplementedError(
+            f"Ionworks cannot set initial_soc on a {type(model).__name__}; "
+            "leave initial_soc out to start from the parameter set's own initial state."
         )
     if isinstance(initial_soc, str):
         # pybamm reads a string as a voltage: a number followed by "V".
@@ -382,7 +390,7 @@ def _prepare(
         )
     model = simulation._unprocessed_model
     temperature = translate.temperatures(parameter_values, experiment, model)[0]
-    if initial_soc is None or voltage:
+    if translate.sets_soc(model) and (initial_soc is None or voltage):
         # The cell starts at the first step's temperature, both locally and on the
         # server, and an MSMR start state depends on it.
         start = parameter_values.copy()
@@ -401,16 +409,17 @@ def _prepare(
         "parameterized_model": part.parameterized_model,
         "protocol_experiment": {
             "protocol": protocol,
-            "name": translate.protocol_name(experiment, t_eval, parameter_values),
+            "name": translate.protocol_name(
+                experiment, t_eval, parameter_values, model
+            ),
         },
-        "experiment_parameters": {
-            "Temperature [°C]": temperature,
-            "Initial SOC [%]": float(initial_soc) * 100,
-        },
+        "experiment_parameters": {"Temperature [°C]": temperature},
         "project_id": project_id,
         "force_rerun": force_rerun,
         "outputs_only": outputs_only,
     }
+    if initial_soc is not None:
+        payload["experiment_parameters"]["Initial SOC [%]"] = float(initial_soc) * 100
     if experiment is not None:
         # As pybamm's experiment solve, a solver failure after the first step
         # returns what solved before it.
@@ -535,10 +544,15 @@ def _esoh_solver(
     return simulation.get_esoh_solver(calc_esoh, None)
 
 
-def _model_id(client: Any, model: pybamm.BaseModel, project_id: str) -> str:
-    """Return the model id to run, uploading the model itself when needed."""
-    structure = translate.model_structure(model)
-    config = translate.model_config(model, structure)
+def _model_id(
+    client: Any,
+    model: pybamm.BaseModel,
+    project_id: str,
+    structure: tuple,
+    config: dict[str, Any] | None,
+) -> str:
+    """Return the model id to run, uploading the model itself when ``config`` is
+    None; ``structure`` and ``config`` are the model's, from ``_pybamm_translate``."""
     if config is not None:
         return resolve_model_id(client, config, project_id)
     # The server takes default numerics from the class and options, not equations.

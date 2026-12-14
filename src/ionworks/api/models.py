@@ -1264,6 +1264,15 @@ class DashboardDocumentVersion(BaseModel):
     created_at: str | None = None
 
 
+class SentPlot(BaseModel):
+    """A plot saved onto a dashboard: the new plot and the dashboard it was put on."""
+
+    model_config = ConfigDict(extra="allow", populate_by_name=True)
+
+    plot_id: str = Field(alias="plotId")
+    dashboard_id: str = Field(alias="dashboardId")
+
+
 class FigureResult(BaseModel):
     """One executed plot recipe.
 

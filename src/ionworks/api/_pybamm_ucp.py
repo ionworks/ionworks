@@ -625,20 +625,7 @@ def plain_solve_protocol(
 
     opening = [] if ramp_to is None else [_ramp(ramp_to)]
     if isinstance(current, Number):
-        if current == 0:
-            step = {"Rest": {"duration": duration, "ends": []}}
-        else:
-            kind = "Discharge" if current > 0 else "Charge"
-            value = abs(float(current))
-            step = {
-                kind: {
-                    "mode": "Current",
-                    "value": value,
-                    "duration": duration,
-                    "ends": [],
-                }
-            }
-        return {"steps": [*opening, step]}
+        return {"steps": [*opening, _value_step("Current", current, duration)]}
     if (
         not isinstance(current, pybamm.Interpolant)
         or len(current.children) != 1
@@ -673,15 +660,105 @@ def plain_solve_protocol(
     return {"steps": [*opening, step], "drive_cycles": drive_cycles}
 
 
-def protocol_json(protocol: dict[str, Any], *, experiment: bool) -> str:
+def controlled_solve_protocol(
+    model: pybamm.BaseModel,
+    mode: str,
+    parameter: str,
+    value: Any,
+    duration: float,
+    ramp_to: float | None = None,
+) -> dict[str, Any]:
+    """Convert a plain solve under an operating mode other than current to a UCP
+    protocol dict.
+
+    A constant voltage or power that pybamm's own control holds becomes a hold or a
+    power step, which installs that control (see :func:`holds_constant`). Anything
+    else, an edited control included, runs under the model's own equation for its
+    current: the algebraic or differential law it holds, or the current it sets
+    explicitly. As in :func:`plain_solve_protocol` the step ends only at
+    ``duration``.
+
+    Parameters
+    ----------
+    model : pybamm.BaseModel
+        The model, read for its equation for the current.
+    mode : str
+        The model's ``"operating mode"`` option.
+    parameter : str
+        The parameter that mode reads, e.g. ``"Voltage function [V]"``.
+    value : float or pybamm.Symbol
+        That parameter's value.
+    duration : float
+        The last ``t_eval`` time, in seconds.
+    ramp_to : float, optional
+        The ambient temperature in °C, when the cell starts elsewhere; the protocol
+        then opens by ramping to it.
+
+    Returns
+    -------
+    dict[str, Any]
+        A one-step protocol, after any ramp.
+    """
+    opening = [] if ramp_to is None else [_ramp(ramp_to)]
+    if not holds_constant(model, mode, parameter, value):
+        current = model.variables["Current [A]"]
+        if current in model.algebraic:
+            control, law = "Algebraic control", model.algebraic[current]
+        elif current in model.rhs:
+            control, law = "Differential control", model.rhs[current]
+        else:
+            control, law = "Current expression", current
+        # The law is signed, so the direction only names the step.
+        params = {"mode": control, "expression": _expression(law)}
+        step = {"Discharge": {**params, "duration": duration, "ends": []}}
+    elif mode == "voltage":
+        params = {"mode": "Voltage", "value": float(value)}
+        step = {"Charge": {**params, "duration": duration, "ends": []}}
+    else:
+        step = _value_step("Power", value, duration)
+    return {"steps": [*opening, step]}
+
+
+def holds_constant(
+    model: pybamm.BaseModel, mode: str, parameter: str, value: Any
+) -> bool:
+    """Whether a plain solve holds a constant voltage or power exactly as pybamm's
+    voltage or power operating mode builds it.
+    """
+    import pybamm
+
+    if mode not in ("voltage", "power") or not isinstance(value, Number):
+        return False
+    voltage, current = model.variables["Voltage [V]"], model.variables["Current [A]"]
+    law = model.algebraic.get(current)
+    held = voltage if mode == "voltage" else voltage * current
+    applied = pybamm.FunctionParameter(parameter, {"Time [s]": pybamm.t})
+    return law is not None and law.id == (held - applied).id
+
+
+def _value_step(mode: str, value: float, duration: float) -> dict[str, Any]:
+    """A constant current or power step, signed as pybamm signs it; a rest at 0."""
+    if value == 0:
+        return {"Rest": {"duration": duration, "ends": []}}
+    kind = "Discharge" if value > 0 else "Charge"
+    params = {"mode": mode, "value": abs(float(value))}
+    return {kind: {**params, "duration": duration, "ends": []}}
+
+
+def protocol_json(
+    protocol: dict[str, Any], *, experiment: bool, from_parameter_set: bool = False
+) -> str:
     """Serialise a UCP protocol dict; JSON is YAML, which the server parses.
 
     The protocol keeps the model's own events as pybamm does: for an ``experiment``
     with the voltage cut-offs widened by 1 V, so its steps' voltage limits are met
-    first, and for a plain solve unchanged.
+    first, and for a plain solve unchanged. With ``from_parameter_set`` the run
+    starts from the parameter values as sent, with no SOC set on them.
     """
-    model_events = "experiment" if experiment else "solve"
-    protocol = {**protocol, "global": {"model_events": model_events}}
+    global_: dict[str, Any] = {"model_events": "experiment" if experiment else "solve"}
+    if from_parameter_set:
+        global_["initial_state_type"] = "parameter_set"
+    protocol = {**protocol, "global": global_}
     return json.dumps(protocol, separators=(",", ":"))
 
 

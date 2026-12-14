@@ -25,6 +25,9 @@ class IonworksError(Exception):
         server: ``wait_for_completion`` raises it when the job it waits on fails or
         is canceled, and ``status_code`` is then None because every request
         succeeded.
+    correlation_id : str | None
+        The server's ``x-correlation-id`` for the failed request, if it sent one.
+        Included in the error's text so it can be quoted to support.
     """
 
     def __init__(
@@ -46,6 +49,7 @@ class IonworksError(Exception):
         """
         self.status_code = status_code
         self.error_code: str | None = None
+        self.correlation_id: str | None = None
 
         # Parse message into string, optional data dict, and error_code
         if isinstance(message, dict):
@@ -66,8 +70,12 @@ class IonworksError(Exception):
         status.
         """
         if self.status_code is None and self.error_code:
-            return f"error code: {self.error_code}, message: {self.message}"
-        return f"error code: {self.status_code}, message: {self.message}"
+            text = f"error code: {self.error_code}, message: {self.message}"
+        else:
+            text = f"error code: {self.status_code}, message: {self.message}"
+        if self.correlation_id:
+            text += f" (correlation id: {self.correlation_id})"
+        return text
 
 
 class AuthenticationError(IonworksError):

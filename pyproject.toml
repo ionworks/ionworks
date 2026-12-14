@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ionworks"
-version = "0.9.0"
-description = "The Ionworks Python package: API client, pipeline schemas, data processing and utilities."
+version = "0.10.0"
+description = "Run parameterization pipelines and PyBaMM simulations, access Ionworks, and prepare cycler data."
 authors = [{ name = "Ionworks Technologies Inc", email = "info@ionworks.com" }]
 readme = { file = "README.md", content-type = "text/markdown" }
 license = { file = "LICENSE" }
@@ -25,7 +25,7 @@ classifiers = [
 keywords = ["ionworks", "battery", "pybamm", "pydantic", "schema", "pipeline"]
 dependencies = [
     "boto3>=1.44.3",
-    "fastexcel>=0.20.2",
+    "fastexcel>=0.22.0",
     "keyring>=25.6 ; sys_platform == 'darwin' or sys_platform == 'win32'",
     "matplotlib>=3.11.2",
     "numpy>=2.0.0",

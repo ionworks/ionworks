@@ -17,9 +17,8 @@ client = iw.api.Client()  # the saved login, or IONWORKS_API_KEY
 | Subpackage | Contents |
 |---|---|
 | `ionworks.api` | Client for the Ionworks API |
-| `ionworks.pipeline` | Pydantic schemas for building pipeline configurations |
+| `ionworks.pipeline` | Parameterization pipelines (fits, calculations, validations) run on Ionworks |
 | `ionworks.data` | Reading, transforming and loading battery cycling data |
-| `ionworks.pybamm` | PyBaMM, with `Simulation.solve` running on Ionworks compute |
 | `ionworks.util` | Shared utilities |
 | `ionworks.pybamm` | PyBaMM, with `Simulation.solve` running on Ionworks (beta) |
 

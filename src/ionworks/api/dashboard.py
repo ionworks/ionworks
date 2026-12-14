@@ -12,6 +12,7 @@ Call :meth:`DashboardClient.reference` for the recipe format, and
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from ._project_id import resolve_project_id
@@ -23,6 +24,7 @@ from .models import (
     PaginatedList,
     ProjectDigest,
     RecipeReference,
+    SentPlot,
     StudyDigest,
     _build_endpoint,
     _parse_list_response,
@@ -33,6 +35,30 @@ MAX_RENDER_BATCH = 50
 
 #: Document ids one list request may name (the API's cap on ``ids``).
 MAX_IDS_PER_REQUEST = 100
+
+
+def mixed_plot_title(x_axis: str, y_axis: str) -> str:
+    """The default title of a plot of simulations against measurements.
+
+    The axes without their units, as the app's plot builders name one, e.g.
+    ``"Voltage vs Time (measured and simulated)"`` for ``Voltage [V]`` against
+    ``Time [h]``.
+
+    Parameters
+    ----------
+    x_axis, y_axis : str
+        The plotted variables, with or without a ``[unit]`` suffix.
+
+    Returns
+    -------
+    str
+        The title.
+    """
+
+    def bare(name: str) -> str:
+        return re.sub(r"\s*\[[^\]]*\]\s*$", "", name)
+
+    return f"{bare(y_axis)} vs {bare(x_axis)} (measured and simulated)"
 
 
 class DashboardClient:
@@ -262,6 +288,133 @@ class DashboardClient:
                     pass
                 raise
         return plot
+
+    def _run_member(self, simulation_id: str) -> dict[str, Any]:
+        """A run as the simulation builder lists it: named, with its model and protocol.
+
+        Parameters
+        ----------
+        simulation_id : str
+            The run to describe.
+
+        Returns
+        -------
+        dict[str, Any]
+            The run's id, its legend name ``"model (run) · protocol"``, and the
+            ``Model`` and ``Protocol`` details the plot's legend and hover read.
+        """
+        run = self.client.get(f"/simulations/{simulation_id}?summary=true") or {}
+        model = run.get("parameterized_model") or {}
+        name = model.get("name")
+        if name and model.get("is_current_version") is False:
+            if model.get("version_number") is not None:
+                name = f"{name} · v{model['version_number']}"
+        protocol = ((run.get("experiment") or {}).get("template") or {}).get("name")
+        details = {
+            key: value
+            for key, value in (("Model", name), ("Protocol", protocol))
+            if isinstance(value, str) and value
+        }
+        label = " · ".join(
+            part
+            for part in (name and f"{name} ({simulation_id[:8]})", protocol)
+            if part
+        )
+        return {
+            "id": simulation_id,
+            "name": label or simulation_id[:8],
+            "details": details,
+        }
+
+    def compare_simulations_with_measurements(
+        self,
+        simulation_ids: list[str],
+        measurement_ids: list[str],
+        x_axis: str = "Time [s]",
+        y_axis: str = "Voltage [V]",
+        title: str | None = None,
+        dashboard_id: str | None = None,
+        new_dashboard_name: str | None = None,
+        project_id: str | None = None,
+    ) -> SentPlot:
+        """Save a plot drawing simulations as lines and measurements as markers.
+
+        Both are read on the same axes: a time axis in minutes or hours reads a
+        measurement's ``Time [s]`` and converts it, a time axis starts each
+        measurement at zero as a simulation starts, and ``Capacity [A.h]`` reads a
+        measurement's ``Net capacity [A.h]`` when it has no ``Capacity [A.h]``. The
+        server renders the plot before saving it and refuses one in which no
+        measurement has data on both axes.
+
+        Parameters
+        ----------
+        simulation_ids : list[str]
+            Completed simulations to draw, at most 50.
+        measurement_ids : list[str]
+            Time-series measurements to overlay, at most 10.
+        x_axis, y_axis : str, optional
+            The variables to plot, as the simulation names them. Defaults to voltage
+            against time.
+        title : str | None, optional
+            The plot's name. Defaults to its axes without units, as the app names
+            one: ``"Voltage vs Time (measured and simulated)"``.
+        dashboard_id : str | None, optional
+            A dashboard to put the plot on. Give this or ``new_dashboard_name``.
+        new_dashboard_name : str | None, optional
+            Create a dashboard with this name for the plot instead.
+        project_id : str | None, optional
+            The project ID. Defaults to the project_id set on the Ionworks client.
+
+        Returns
+        -------
+        SentPlot
+            The new plot's ``plot_id`` and the ``dashboard_id`` it was put on.
+
+        Raises
+        ------
+        IonworksError
+            If the plot cannot be drawn (no measurement has data on both axes, a
+            simulation has not completed) or the dashboard cannot be found.
+
+        Examples
+        --------
+        Overlay a cycler run on the simulation of its protocol::
+
+            sent = client.dashboard.compare_simulations_with_measurements(
+                [simulation.id], [measurement.id], new_dashboard_name="Validation"
+            )
+        """
+        if (dashboard_id is None) == (new_dashboard_name is None):
+            raise ValueError("Give exactly one of dashboard_id or new_dashboard_name")
+        if title is None:
+            title = mixed_plot_title(x_axis, y_axis)
+        measurements = [
+            {"id": mid, "name": self.client.get(f"/cell_measurements/{mid}")["name"]}
+            for mid in measurement_ids
+        ]
+        members = [self._run_member(sid) for sid in simulation_ids]
+        body: dict[str, Any] = {
+            "title": title,
+            "origin": {
+                "kind": "simulation_plot",
+                "config": {
+                    "type": "line-chart",
+                    "plotType": "Time series",
+                    "xAxis": x_axis,
+                    "yAxis": y_axis,
+                },
+                "members": members,
+                "single": len(simulation_ids) == 1,
+                "measurements": measurements,
+            },
+        }
+        if dashboard_id is not None:
+            body["dashboardId"] = dashboard_id
+        else:
+            body["newDashboardName"] = new_dashboard_name
+        return SentPlot.model_validate(
+            self.client.post(f"{self._prefix(project_id)}/send-plot", body)
+        )
 
     def _create(
         self, body: dict[str, Any], project_id: str | None

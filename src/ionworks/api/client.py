@@ -427,7 +427,12 @@ class Client:
         """
         correlation_id = e.response.headers.get("x-correlation-id")
         if correlation_id:
-            print(f"x-correlation-id: {correlation_id}")
+            logger.debug(
+                "HTTP %s from %s, x-correlation-id: %s",
+                e.response.status_code,
+                url,
+                correlation_id,
+            )
         error_code: str | None = None
         try:
             error_body = e.response.json()
@@ -448,7 +453,9 @@ class Client:
         # A named failure (expired vs. wrong API key) gets its own subclass so
         # callers need not string-match; unknown codes stay IonworksError.
         error_class = error_class_for(error_code)
-        raise error_class(error_detail, status_code=e.response.status_code) from None
+        error = error_class(error_detail, status_code=e.response.status_code)
+        error.correlation_id = correlation_id
+        raise error from None
 
     def _raise_for_request_error(
         self,

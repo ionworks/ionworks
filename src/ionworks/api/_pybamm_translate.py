@@ -23,16 +23,18 @@ if TYPE_CHECKING:
 
 _POC_LIMIT = ucp._POC_LIMIT
 
-#: The pybamm model families Ionworks runs; the server rebuilds their built-in models.
-_FAMILIES = ("lithium_ion", "equivalent_circuit")
-_FAMILY_PREFIX = "pybamm.models.full_battery_models."
+#: The pybamm model families whose built-in models the server rebuilds from a config.
+_FAMILIES = ("lithium_ion", "equivalent_circuit", "lead_acid", "sodium_ion")
+#: What the protocol engine drives and records in every model it runs.
+_BATTERY_VARIABLES = ("Current [A]", "Voltage [V]")
 
 
 def check_model_family(model: pybamm.BaseModel) -> None:
-    """Refuse a model from a pybamm chemistry family Ionworks does not run yet.
+    """Refuse a model Ionworks does not run yet.
 
-    A subclass is refused when any class it builds on belongs to such a family, as
-    ``pybamm.sodium_ion.BasicDFN`` does although it extends the lithium-ion base.
+    Any battery model runs, of any chemistry: the protocol engine drives its
+    ``Current [A]`` and records its ``Voltage [V]``, so a model without them is
+    refused.
 
     Parameters
     ----------
@@ -42,19 +44,35 @@ def check_model_family(model: pybamm.BaseModel) -> None:
     Raises
     ------
     NotImplementedError
-        If the model is, for example, a ``pybamm.lead_acid`` or
-        ``pybamm.sodium_ion`` model.
+        If the model defines no ``Current [A]`` or ``Voltage [V]``.
     """
-    for cls in type(model).__mro__:
-        if not cls.__module__.startswith(_FAMILY_PREFIX):
-            continue
-        family = cls.__module__.removeprefix(_FAMILY_PREFIX).split(".")[0]
-        if family not in ("base_battery_model", *_FAMILIES):
-            raise NotImplementedError(
-                f"{type(model).__name__} is a pybamm.{family} model, and only "
-                "lithium-ion and equivalent-circuit models run on Ionworks for now. "
-                "Run this one locally with ionworks.pybamm.configure(local=True)."
-            )
+    missing = [name for name in _BATTERY_VARIABLES if name not in model.variables]
+    if missing:
+        raise NotImplementedError(
+            f"{type(model).__name__} defines no {' or '.join(map(repr, missing))}; "
+            "only battery models run on Ionworks. Run locally with "
+            "ionworks.pybamm.configure(local=True)."
+        )
+
+
+def sets_soc(model: pybamm.BaseModel) -> bool:
+    """Whether the server sets the model's initial state from an SOC.
+
+    Custom initial-state hooks do not survive upload, so models with them start
+    from their parameter values. A custom model with lithium-ion ``param`` otherwise
+    counts as lithium-ion, as pybamm's ``solve`` reads it for stoichiometry limits.
+    """
+    import pybamm
+
+    return not (
+        hasattr(type(model), "set_initial_state")
+        or hasattr(model, "custom_set_initial_state")
+    ) and (
+        isinstance(
+            model, pybamm.lithium_ion.BaseModel | pybamm.equivalent_circuit.Thevenin
+        )
+        or isinstance(getattr(model, "param", None), pybamm.LithiumIonParameters)
+    )
 
 
 def _builtin_family(model: pybamm.BaseModel) -> str | None:
@@ -89,16 +107,15 @@ def model_config(
     -------
     dict[str, Any] or None
         ``{"type": <class name>, "module": <family>, "options": {...}}``, or None
-        when the model is not a built-in ``pybamm.lithium_ion`` or
-        ``pybamm.equivalent_circuit`` model or was edited after construction
-        (variables, equations, conditions or events).
+        when the model is not a built-in model of one of ``_FAMILIES`` or was
+        edited after construction (variables, equations, conditions or events).
     """
     cls = type(model)
     family = _builtin_family(model)
     if family is None:
         return None
     defaults = _default_options(cls)
-    if defaults is None or not _takes_options(cls):
+    if defaults is None:
         return None
     if structure is None:
         structure = model_structure(model)
@@ -109,6 +126,8 @@ def model_config(
         for key, value in model.options.items()
         if value != defaults.get(key)
     }
+    if options and not _takes_options(cls):
+        return None
     return {"type": cls.__name__, "module": family, "options": options}
 
 
@@ -130,7 +149,7 @@ def _default_options(cls: type[pybamm.BaseModel]) -> dict[str, Any] | None:
 def _takes_options(cls: type[pybamm.BaseModel]) -> bool:
     """Whether a class is built with ``options=``, as the server rebuilds a config.
 
-    ``BasicDFN``, ``BasicSPM`` and a few other classes take none, so are sent whole.
+    One that takes none is rebuilt only with its default options.
     """
     return "options" in inspect.signature(cls).parameters
 
@@ -417,8 +436,8 @@ def protocol_text(
 
     With an experiment, each cycle becomes a step block, so the server increments the
     cycle number where pybamm does, and a run of identical cycles is one block
-    repeated. Without one, a plain ``solve(t_eval)`` becomes a single discharge,
-    charge, rest or current-profile step lasting until the last ``t_eval`` time.
+    repeated. Without one, a plain ``solve(t_eval)`` becomes one step lasting until
+    the last ``t_eval`` time, driven as the model's operating mode drives it.
     Either way the protocol keeps the model's own events as pybamm does, so a run
     stops at them as locally (see ``_pybamm_ucp.protocol_json``).
 
@@ -429,11 +448,11 @@ def protocol_text(
     t_eval : sequence of float or None
         Times passed to ``solve``; only the first and last are used.
     parameter_values : pybamm.ParameterValues
-        Parameter values, read for the applied current of a plain solve, the
-        temperatures and the cells in series.
+        Parameter values, read for what drives a plain solve, the temperatures and
+        the cells in series.
     model : pybamm.BaseModel, optional
-        The model, read for its variables, which custom steps and terminations are
-        functions of, and whether it uses the initial temperature.
+        The model, read for its operating mode, its variables, which custom steps and
+        terminations are functions of, and whether it uses the initial temperature.
     t_interp : sequence of float, optional
         Times a plain solve records at, sent as its step's ``resolution.t_interp``.
 
@@ -447,9 +466,11 @@ def protocol_text(
     ValueError
         If there is neither an experiment nor ``t_eval``.
     NotImplementedError
-        If the current is neither constant nor a linear interpolant over time, or a
-        step has no UCP equivalent.
+        If the current is neither constant nor a linear interpolant over time, the
+        operating mode is CCCV or a function, or a step has no UCP equivalent.
     """
+    # A model the server sets no SOC on starts from its parameter values.
+    from_parameter_set = model is not None and not sets_soc(model)
     if experiment is not None:
         if t_interp is not None:
             raise NotImplementedError(
@@ -472,6 +493,7 @@ def protocol_text(
                 variables=None if model is None else model.variables,
             ),
             experiment=True,
+            from_parameter_set=from_parameter_set,
         )
 
     if t_eval is None or len(t_eval) == 0:
@@ -487,38 +509,72 @@ def protocol_text(
     # An empty t_interp leaves pybamm's adaptive points, as no t_interp does.
     times = ucp.check_t_interp(t_interp, duration) if t_interp is not None else None
     times = times or None
-    mode = (getattr(model, "options", None) or {}).get("operating mode", "current")
-    if mode != "current":
-        # The step drives the current, which the model would not read.
-        raise NotImplementedError(
-            f"{_POC_LIMIT} a solve without an experiment only under the 'current' "
-            f"operating mode; got {mode!r}. Run it locally with "
-            "ionworks.pybamm.configure(local=True)."
-        )
     initial, ambient = temperatures(parameter_values, None, model)
-    current = _required(parameter_values, "Current function [A]")
-    if times is not None and not isinstance(current, Number):
-        # The engine stops at every point of the profile, which a local plain
-        # solve does not, so the recorded points would differ.
-        raise NotImplementedError(
-            f"{_POC_LIMIT} t_interp only under a constant 'Current function "
-            "[A]'. Use a pybamm.Experiment with pybamm.step.current(...) and a "
-            "period instead."
+    ramp_to = None if initial == ambient else ambient
+    mode, control = _control_parameter(model)
+    if mode != "current":
+        value = _required(parameter_values, control)
+        protocol = ucp.controlled_solve_protocol(
+            model, mode, control, value, duration, ramp_to
         )
-    protocol = ucp.plain_solve_protocol(
-        current, duration, ramp_to=None if initial == ambient else ambient
-    )
+    else:
+        current = _required(parameter_values, control)
+        if times is not None and not isinstance(current, Number):
+            # The engine stops at every point of the profile, which a local plain
+            # solve does not, so the recorded points would differ.
+            raise NotImplementedError(
+                f"{_POC_LIMIT} t_interp only under a constant 'Current function "
+                "[A]'. Use a pybamm.Experiment with pybamm.step.current(...) and a "
+                "period instead."
+            )
+        protocol = ucp.plain_solve_protocol(current, duration, ramp_to=ramp_to)
     if times is not None:
         protocol = ucp.with_t_interp(protocol, times)
-    return ucp.protocol_json(protocol, experiment=False)
+    return ucp.protocol_json(
+        protocol, experiment=False, from_parameter_set=from_parameter_set
+    )
 
 
-def _plain_step_name(current: float, duration: float) -> str:
-    """Name a plain solve under a constant current as one experiment step."""
-    if current == 0:
+#: The parameter each operating mode a plain solve runs under reads. CCCV and a
+#: function of the model's variables have no UCP step that runs them as pybamm does.
+_CONTROL_PARAMETERS = {
+    "current": "Current function [A]",
+    "voltage": "Voltage function [V]",
+    "power": "Power function [W]",
+    "differential power": "Power function [W]",
+    "explicit power": "Power function [W]",
+    "resistance": "Resistance function [Ohm]",
+    "differential resistance": "Resistance function [Ohm]",
+    "explicit resistance": "Resistance function [Ohm]",
+}
+
+
+def _control_parameter(model: pybamm.BaseModel | None) -> tuple[str, str]:
+    """A plain solve's operating mode and the parameter it is driven by, or a
+    refusal.
+    """
+    mode = (getattr(model, "options", None) or {}).get("operating mode", "current")
+    if not isinstance(mode, str) or mode not in _CONTROL_PARAMETERS:
+        raise NotImplementedError(
+            f"{_POC_LIMIT} a solve without an experiment only under the "
+            f"{', '.join(map(repr, _CONTROL_PARAMETERS))} operating modes; got "
+            f"{mode!r}. Use a pybamm.Experiment, or run it locally with "
+            "ionworks.pybamm.configure(local=True)."
+        )
+    return mode, _CONTROL_PARAMETERS[mode]
+
+
+def _plain_step_name(value: float, mode: str, duration: float) -> str:
+    """Name a plain solve under a constant current, power or voltage as one
+    experiment step.
+    """
+    if mode == "voltage":
+        return f"Hold at {value} V for {duration} seconds"
+    if value == 0:
         return f"Rest for {duration} seconds"
-    direction = "Discharge" if current > 0 else "Charge"
-    return f"{direction} at {abs(current)} A for {duration} seconds"
+    direction = "Discharge" if value > 0 else "Charge"
+    unit = "A" if mode == "current" else "W"
+    return f"{direction} at {abs(value)} {unit} for {duration} seconds"
 
 
 #: Longest protocol name sent; longer ones end in an ellipsis.
@@ -529,6 +585,7 @@ def protocol_name(
     experiment: pybamm.Experiment | None,
     t_eval: Sequence[float] | None = None,
     parameter_values: pybamm.ParameterValues | None = None,
+    model: pybamm.BaseModel | None = None,
 ) -> str:
     """Name a protocol after what it does, e.g. ``"Discharge at 1C …; Rest … × 100"``.
 
@@ -539,7 +596,9 @@ def protocol_name(
     t_eval : sequence of float, optional
         Times passed to a plain ``solve``, whose last one is its step's duration.
     parameter_values : pybamm.ParameterValues, optional
-        A plain solve's parameter values, read for its current.
+        A plain solve's parameter values, read for what drives it.
+    model : pybamm.BaseModel, optional
+        A plain solve's model, read for its operating mode.
 
     Returns
     -------
@@ -549,11 +608,17 @@ def protocol_name(
         ``_MAX_NAME`` characters.
     """
     if experiment is None:
-        current = _required(parameter_values, "Current function [A]")
-        if isinstance(current, Number):
-            name = _plain_step_name(float(current), float(t_eval[-1]))
-        else:
+        mode, control = _control_parameter(model)
+        value = _required(parameter_values, control)
+        # Named after the step protocol_text sends.
+        if (mode == "current" and isinstance(value, Number)) or ucp.holds_constant(
+            model, mode, control, value
+        ):
+            name = _plain_step_name(float(value), mode, float(t_eval[-1]))
+        elif mode == "current":
             name = "Current profile (pybamm)"
+        else:
+            name = f"{mode.capitalize()} control (pybamm)"
     else:
         lengths = list(experiment.cycle_lengths)
         steps = [

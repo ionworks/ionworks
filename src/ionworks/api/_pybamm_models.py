@@ -23,11 +23,22 @@ def model_name(config: dict[str, Any]) -> str:
     """
     options = config.get("options") or {}
     if not options:
-        return f"{config['type']} (pybamm)"
+        return f"{_model_type(config)} (pybamm)"
     digest = hashlib.sha256(
         json.dumps(options, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()[:8]
-    return f"{config['type']} [{digest}] (pybamm)"
+    return f"{_model_type(config)} [{digest}] (pybamm)"
+
+
+def _model_type(config: dict[str, Any]) -> str:
+    """The class name, qualified by its family outside lithium-ion and ECM.
+
+    Other families repeat lithium-ion class names: ``pybamm.sodium_ion.BasicDFN`` is
+    ``sodium_ion.BasicDFN``.
+    """
+    if config.get("module", "lithium_ion") in ("lithium_ion", "equivalent_circuit"):
+        return config["type"]
+    return f"{config['module']}.{config['type']}"
 
 
 def _first_id(client: Any, name: str, project_id: str) -> str | None:
@@ -62,7 +73,7 @@ def resolve_model_id(client: Any, config: dict[str, Any], project_id: str) -> st
         If the model has to be created and the caller may not create models.
     """
     if not config.get("options"):
-        system_id = _first_id(client, f"{config['type']} (Full Cell)", project_id)
+        system_id = _first_id(client, f"{_model_type(config)} (Full Cell)", project_id)
         if system_id:
             return system_id
 

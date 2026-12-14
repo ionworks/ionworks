@@ -12,6 +12,17 @@ Release notes for the packages `ionworks` replaces are kept in the docs:
 
 <!-- New release sections are prepended below by the release-packages skill. -->
 
+## [0.10.0] - 2026-12-14
+
+### Added
+- `ionworks.pybamm` runs any battery model with `Current [A]` and `Voltage [V]`, such as sodium-ion and lead-acid, which were refused; one pybamm sets no SOC for starts from its parameter values and refuses `initial_soc` (#3166)
+- `ionworks.pybamm` runs a plain solve under the `voltage`, `power` and `resistance` operating modes, their differential and explicit forms, and time-varying controls, which were refused; `"CCCV"` is still refused (#3167)
+- `client.dashboard.compare_simulations_with_measurements(...)` puts simulations and measurements on one dashboard plot and returns a `SentPlot` (#3049)
+- `IonworksError.correlation_id` holds the failed request's `x-correlation-id`, which the error's text also quotes (#3093)
+
+### Fixed
+- A handled HTTP error no longer prints a stray `x-correlation-id` line (#3093)
+
 ## [0.9.0] - 2026-12-10
 
 ### Breaking changes
