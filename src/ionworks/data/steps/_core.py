@@ -40,13 +40,38 @@ def summarize(
         available), "Cycle charge capacity [A.h]" and "Cycle discharge capacity [A.h]"
         columns, "Cycle charge energy [W.h]" and "Cycle discharge energy [W.h]" columns
         (if energy columns are present), and a "Cycle from cycler" column (only if
-        provided in the input data).
+        provided in the input data). Current density data also gets its
+        ``[mA.h.cm-2]`` and ``[mW.h.cm-2]`` capacity and energy, per step and per
+        cycle.
     """
     steps_list = identify(data, cell_spec=cell_spec)
     steps_pl = pl.DataFrame(steps_list)
     steps_pl = set_cycle_capacity(steps_pl)
     steps_pl = set_cycle_energy(steps_pl)
-    return steps_pl
+    return _set_cycle_per_area(steps_pl)
+
+
+def _per_area_columns() -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Per-step and matching per-cycle capacity and energy columns of density data."""
+    columns = iwdata.transform.cumulative_columns({"current units": "density"})
+    return columns[:4], columns[4:]
+
+
+def _set_cycle_per_area(steps: pl.DataFrame) -> pl.DataFrame:
+    """Add per-cycle sums of whichever per-area capacity and energy columns exist."""
+    if "Cycle count" not in steps.columns:
+        return steps
+    pairs = [
+        (c, cycle)
+        for c, cycle in zip(*_per_area_columns(), strict=True)
+        if c in steps.columns
+    ]
+    if not pairs:
+        return steps
+    sums = steps.group_by("Cycle count").agg(
+        pl.col(c).sum().alias(cycle) for c, cycle in pairs
+    )
+    return steps.join(sums, on="Cycle count", how="left")
 
 
 def _validate_and_prepare(
@@ -231,6 +256,13 @@ def _build_agg_exprs(
     else:
         charge_energy_expr = pl.lit(0.0).alias("Charge energy [W.h]")
 
+    # Per-area capacity and energy, alongside the total-unit columns above
+    per_area_aggs = [
+        (pl.col(c).last() - pl.col(c).first()).alias(c)
+        for c in _per_area_columns()[0]
+        if c in columns
+    ]
+
     # Voltage stats
     voltage_aggs = [
         pl.col("Voltage [V]").min().alias("Min voltage [V]"),
@@ -308,6 +340,7 @@ def _build_agg_exprs(
             *capacity_aggs,
             discharge_energy_expr,
             charge_energy_expr,
+            *per_area_aggs,
             *voltage_aggs,
             *current_aggs,
             *power_aggs,

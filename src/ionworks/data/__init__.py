@@ -10,6 +10,8 @@ from .load import (
     get_cache_ttl,
     clear_cache,
     window_rows,
+    StepWindow,
+    step_window,
 )
 from .piecewise_linear_timeseries import (
     PiecewiseLinearTimeseries,

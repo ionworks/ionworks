@@ -1,16 +1,49 @@
 """Schema for Validation pipeline element."""
 
-from pydantic import Field
+from typing import Annotated
+
+from pydantic import AfterValidator, Field
 
 from .base import BaseSchema
-from .objective_functions.objective_functions import CostUnion
+from .objective_functions.objective_functions import (
+    MAE,
+    MSE,
+    RMSE,
+    SSE,
+    ChiSquare,
+    Max,
+    Wasserstein,
+)
 from .objectives.objectives import ObjectiveUnion
 
-# Each objective is validated by the discriminated ``ObjectiveUnion`` — dispatched
-# on its ``type`` to the concrete leaf; unknown/base types and bogus keys reject.
-# Summary stats are cost functions discriminated by ``type``; the trailing
-# ``str`` arm mirrors the ``cost`` fields (bare-name shorthand parity).
-_SummaryStatLike = CostUnion | str
+_SummaryStat = RMSE | MAE | Max | MSE | SSE | ChiSquare | Wasserstein
+_SUMMARY_STAT_FIELDS = {
+    "type",
+    "normalization",
+    "nan_values",
+    "variable_standard_deviations",
+}
+
+
+def _check_summary_stat(stat: _SummaryStat) -> _SummaryStat:
+    """Reject weights and scoping, which a per-variable statistic has no use for."""
+    unsupported = [
+        field
+        for field, value in stat
+        if value is not None and field not in _SUMMARY_STAT_FIELDS
+    ]
+    if unsupported:
+        raise ValueError(
+            f"Summary statistic {stat.type} was given {unsupported}, but summary "
+            "statistics are reported per variable and unweighted. Remove these "
+            "arguments."
+        )
+    return stat
+
+
+_SummaryStatLike = Annotated[
+    _SummaryStat, Field(discriminator="type"), AfterValidator(_check_summary_stat)
+]
 
 
 class Validation(BaseSchema):
@@ -34,9 +67,21 @@ class Validation(BaseSchema):
         the objective describing what to simulate and what to compare.
     summary_stats : list[Cost | dict], optional
         Which scalar error metrics to report (e.g. ``RMSE()``,
-        ``MAE()``, ``Max()``). If you leave this unset, sensible
-        defaults are filled in for fitting-style objectives so the
-        report carries the same physical units as the measurements.
+        ``MAE()``, ``Max()``) for each fitting objective. If you leave
+        this unset, RMSE, MAE and max error are reported if every
+        objective is a fitting objective; if any is a design objective
+        there is no default, and the fitting objectives report none. A
+        design objective always reports its own metrics instead. Each entry
+        is an ``RMSE``, ``MAE``, ``Max``, ``MSE``, ``SSE``, ``ChiSquare``
+        or ``Wasserstein``, reported per variable and unweighted. It is in
+        the variable's units, e.g. ``"RMSE [mV] (Voltage [V])"``, or their
+        square for ``MSE`` and ``SSE``, unless it sets ``normalization``,
+        when it is divided by the quantity its label names, e.g.
+        ``"RMSE [normalized by mean] (Voltage [V])"``. A fitting cost's
+        default normalization of ``"mean"`` does not apply. ``ChiSquare``
+        has no unit, and has no value for a variable without a standard
+        deviation: ``None`` in results fetched from the API, NaN when run
+        locally.
 
     Examples
     --------
@@ -69,9 +114,17 @@ class Validation(BaseSchema):
         description=(
             "Scalar error metrics (e.g. ``RMSE()``, ``MAE()``, "
             "``Max()``) to report alongside the time-series comparison. "
-            "Leave unset to get sensible defaults for fitting "
-            "objectives — the metrics will then carry the same physical "
-            "units as the underlying measurements."
+            "Leave unset to report RMSE, MAE and max error if every objective is a "
+            "fitting objective; if any is a design objective there is no default, "
+            "and the fitting objectives report none. A design objective always "
+            "reports its own metrics instead. Each entry is an ``RMSE``, ``MAE``, "
+            "``Max``, ``MSE``, ``SSE``, ``ChiSquare`` or ``Wasserstein``, reported per variable and "
+            "unweighted. It is in the variable's units, or their square for "
+            "``MSE`` and ``SSE``, unless it sets ``normalization``, when it is "
+            "divided by the quantity its label names. A fitting cost's default "
+            'normalization of ``"mean"`` does not apply. ``ChiSquare`` has no '
+            "unit, and has no value for a variable without a standard deviation: "
+            "``None`` in results fetched from the API, NaN when run locally."
         ),
     )
 

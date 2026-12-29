@@ -15,6 +15,7 @@ import pydantic
 
 from . import base
 from .base import BaseSchema, _serialize_value
+from .data_loader import DataLoaderOptions
 
 # The token of the multiple measurement whose S.each fn is running, if any.
 _EACH_SCOPE: ContextVar[str | None] = ContextVar("_EACH_SCOPE", default=None)
@@ -87,8 +88,8 @@ class Measurement:
     #: with no steps to pick from.
     steps: bool = True
     multiple: bool = False
-    #: Data options applied to every pick, e.g. ``{"first_step": 2}``. Step bounds
-    #: here must be step indices.
+    #: Data options applied to every pick, e.g. ``{"first_step": 2}``: fields of
+    #: ``DataLoaderOptions``, with step bounds as step indices.
     options: dict | None = None
     help: str | None = None
     _id: str = field(default_factory=lambda: uuid4().hex, init=False, repr=False)
@@ -120,6 +121,66 @@ class Measurement:
         ... )
         """
         return _DataValue(self, "initial_voltage")
+
+    @property
+    def initial_temperature(self) -> "_DataValue":
+        """The temperature the picked data starts at, in K, read when the template
+        runs.
+
+        It is the ``Temperature [degC]`` of the first sample of the first kept step,
+        where ``initial_voltage`` is read, so a transform such as ``interpolate``
+        that moves the first fitted sample does not move it; a ``DataLoader``'s own
+        ``initial_temperature`` reads the transformed data instead. A measurement
+        with no such column, or an empty first reading, fails the run. Use it as an
+        objective's ``"Initial temperature [K]"`` and, for a test in a chamber held
+        at that temperature, ``"Ambient temperature [K]"``.
+
+        Examples
+        --------
+        >>> run = S.Measurement("C/2 discharge")
+        >>> T0 = run.initial_temperature
+        >>> iws.objectives.CurrentDriven(
+        ...     run,
+        ...     options={"model": "SPM"},
+        ...     parameters={
+        ...         "Initial temperature [K]": T0,
+        ...         "Ambient temperature [K]": T0,
+        ...     },
+        ... )
+        """
+        return _DataValue(self, "initial_temperature")
+
+    def initial_hysteresis_state(
+        self, electrode: Literal["negative", "positive"]
+    ) -> "_DataValue":
+        """An electrode's hysteresis state at the start of the picked data.
+
+        It follows the direction of the nearest earlier step that moved charge,
+        skipping rests and EIS: after a charge the negative electrode starts at -1
+        (lithiation branch) and the positive at 1 (delithiation branch), after a
+        discharge the reverse, and both at 0 when nothing before the data moved
+        charge. Use it as the ``"Initial hysteresis state in <electrode> electrode"``
+        of each phase with a hysteresis open-circuit potential.
+
+        Parameters
+        ----------
+        electrode : str
+            ``"negative"`` or ``"positive"``.
+
+        Examples
+        --------
+        >>> run = S.Measurement("C/2 discharge")
+        >>> iws.objectives.CurrentDriven(
+        ...     run,
+        ...     options={"model": "SPM"},
+        ...     parameters={
+        ...         "Initial hysteresis state in negative electrode": (
+        ...             run.initial_hysteresis_state("negative")
+        ...         )
+        ...     },
+        ... )
+        """
+        return _hysteresis_value(self, electrode)
 
 
 @dataclass(eq=False)
@@ -200,6 +261,21 @@ class _Item:
         """The voltage this measurement's data starts at, as ``Measurement``'s."""
         return _DataValue(self, "initial_voltage")
 
+    @property
+    def initial_temperature(self) -> "_DataValue":
+        """The temperature this measurement's data starts at, in K, as
+        ``Measurement``'s.
+        """
+        return _DataValue(self, "initial_temperature")
+
+    def initial_hysteresis_state(
+        self, electrode: Literal["negative", "positive"]
+    ) -> "_DataValue":
+        """An electrode's hysteresis state where this measurement's data starts, as
+        ``Measurement``'s.
+        """
+        return _hysteresis_value(self, electrode)
+
     def parameter(self, name: str) -> "_ItemParameter":
         """This measurement's own copy of fitted parameter ``name``.
 
@@ -256,7 +332,20 @@ def item_parameter_name(name: str, item: str) -> str:
 
 
 #: Values a template can read from a measurement's data when it runs.
-DATA_VALUES = ("initial_voltage",)
+DATA_VALUES = (
+    "initial_voltage",
+    "initial_temperature",
+    "initial_hysteresis_state_negative",
+    "initial_hysteresis_state_positive",
+)
+
+
+def _hysteresis_value(source: "Measurement | _Item", electrode: str) -> "_DataValue":
+    if electrode not in ("negative", "positive"):
+        raise ValueError(
+            f"electrode must be 'negative' or 'positive'; got {electrode!r}"
+        )
+    return _DataValue(source, f"initial_hysteresis_state_{electrode}")
 
 
 @dataclass(eq=False)
@@ -351,9 +440,9 @@ def _each(measurement: Measurement, fn: Callable[[Any], Any]) -> _Each:
     outside ``fn`` are shared by every item. Using a per-item ``S.Scalar`` outside
     ``fn`` is an error, as is repeating one measurement in two ``S.each``.
 
-    The placeholder's ``initial_voltage`` is each measurement's starting voltage,
-    read from its data, and ``parameter(name)`` is each measurement's own copy of a
-    fitted parameter declared with ``S.per_item``.
+    The placeholder reads its measurement's starting state from the data, as a
+    ``Measurement`` does, and ``parameter(name)`` is its own copy of a fitted
+    parameter declared with ``S.per_item``.
 
     Examples
     --------
@@ -711,6 +800,54 @@ class _ScalarSpec(BaseSchema):
         return self
 
 
+def _is_index(v: Any) -> bool:
+    return type(v) is int and v >= 0
+
+
+def _step_defaults(options: dict) -> dict:
+    """A measurement slot's options with its default step bounds in canonical form.
+
+    A deprecated ``first_step_dict``/``last_step_dict`` naming a step becomes
+    ``first_step``/``last_step``; one naming a cycle stays as it is.
+
+    Raises
+    ------
+    ValueError
+        If a bound is not a step index, ``{"step": n}`` or ``{"cycle": n}``, or both
+        spellings of one bound are given. A string bound is a SQL query, which
+        preview would run.
+    """
+    out = dict(options)
+    for key in ("first_step", "last_step"):
+        alias = f"{key}_dict"
+        value, deprecated = out.get(key), out.get(alias)
+        if value is not None and deprecated is not None:
+            raise ValueError(f"Cannot specify both {key} and {alias}")
+        if value is not None and not _is_index(value):
+            raise ValueError(
+                f"options['{key}'] must be a step index (a non-negative int); "
+                f"got {value!r}"
+            )
+        if deprecated is None:
+            continue
+        if _is_index(deprecated):
+            deprecated = {"step": deprecated}
+        kind, n = (
+            next(iter(deprecated.items()))
+            if isinstance(deprecated, dict) and len(deprecated) == 1
+            else (None, None)
+        )
+        if kind not in ("step", "cycle") or not _is_index(n):
+            raise ValueError(
+                f"options['{alias}'] must be {{'step': n}} or {{'cycle': n}} with n a "
+                f"non-negative int; got {deprecated!r}"
+            )
+        if kind == "step":
+            del out[alias]
+            out[key] = n
+    return out
+
+
 class _MeasurementSpec(BaseSchema):
     _emit_type = False
     kind: Literal["measurement"]
@@ -724,11 +861,11 @@ class _MeasurementSpec(BaseSchema):
     @pydantic.field_validator("options")
     @classmethod
     def _steps_are_indices(cls, options):
-        # A string step is a SQL query, which the API would run on preview.
-        for key in ("first_step", "last_step"):
-            value = (options or {}).get(key)
-            if value is not None and type(value) is not int:
-                raise ValueError(f"options['{key}'] must be a step index (an int)")
+        if options is None:
+            return None
+        options = _step_defaults(options)
+        # The rule the run applies, so an option it would reject fails on save.
+        DataLoaderOptions.model_validate(options)
         return options
 
     @pydantic.model_validator(mode="after")
@@ -1140,12 +1277,17 @@ def _item_keys(key: str, fill: list) -> list[str]:
     return [f"{key}_{i + 1}" for i in range(len(fill))]
 
 
-def _render_measurement(spec: dict, fill: dict) -> dict:
+def _render_measurement(key: str, spec: dict, fill: dict) -> dict:
     """Render one measurement fill to its ``{"data", "options"}`` wire form."""
-    opts = dict(spec.get("options") or {})
+    try:
+        # A template stored before its options were checked on save.
+        opts = _step_defaults(spec.get("options") or {})
+    except ValueError as e:
+        raise TemplateFillError(f"'{spec['label']}': {e}", key) from None
     for k in ("first_step", "last_step"):
         if fill.get(k) is not None:
             opts[k] = fill[k]
+            opts.pop(f"{k}_dict", None)
     payload = {"data": f"db:{fill['measurement_id']}"}
     if opts:
         payload["options"] = opts
@@ -1157,7 +1299,7 @@ def substitute(
     slots: dict[str, dict],
     fills: dict,
     model: Callable[[dict], dict] | None = None,
-    data_value: Callable[[dict, str], float | None] | None = None,
+    data_value: Callable[[dict, str, str], float | None] | None = None,
 ) -> dict:
     """Replace every slot marker in a template's pipeline with its rendered fill.
 
@@ -1178,10 +1320,10 @@ def substitute(
         its model's config). It is called once per model slot and raises
         ``ValueError`` with the reason when the fill can't be resolved.
     data_value : callable, optional
-        Reads a value (e.g. ``"initial_voltage"``) from a measurement, given the
-        measurement's rendered ``{"data", "options"}`` and the value's name. It
-        returns None, or raises ``ValueError`` with the reason, when the data has no
-        such value.
+        Reads a value (one of ``DATA_VALUES``) from a measurement, given the
+        measurement's rendered ``{"data", "options"}``, the value's name and the key
+        of the slot reading it. It returns None, or raises ``ValueError`` with the
+        reason, when the data has no such value.
 
     Returns
     -------
@@ -1224,7 +1366,7 @@ def substitute(
         if data_value is None:
             raise TemplateFillError(f"{name}: no data value resolver was given", key)
         try:
-            v = data_value(measurement, value)
+            v = data_value(measurement, value, key)
         except ValueError as e:
             raise TemplateFillError(f"{name}: {e}", key) from None
         if v is None:
@@ -1242,10 +1384,10 @@ def substitute(
         if set(node) == {"$slot"}:
             key = node["$slot"]
             if key == "$it":
-                return _render_measurement(it_spec, it)
+                return _render_measurement(it_key, it_spec, it)
             spec, fill = get(key)
             if spec["kind"] == "measurement":
-                return _render_measurement(spec, fill)
+                return _render_measurement(key, spec, fill)
             if spec["kind"] == "model":
                 return resolve_model(key, spec, fill)
             if spec["kind"] in ("pipeline", "cell_spec"):
@@ -1256,10 +1398,10 @@ def substitute(
         if "$data" in node:
             key = node["$data"]
             if key == "$it":
-                rendered = _render_measurement(it_spec, it)
+                rendered = _render_measurement(it_key, it_spec, it)
                 return read(it_key, it_spec["label"], rendered, node["value"])
             spec, fill = get(key)
-            rendered = _render_measurement(spec, fill)
+            rendered = _render_measurement(key, spec, fill)
             return read(key, spec["label"], rendered, node["value"])
         if "$each" in node:
             key = node["$each"]

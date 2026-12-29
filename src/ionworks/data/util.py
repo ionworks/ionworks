@@ -17,6 +17,19 @@ def get_current_and_capacity_units(options: dict | None) -> tuple[str, str]:
     return current_units, capacity_units
 
 
+def get_current_units_options(data: pl.DataFrame) -> dict:
+    """Return ``{"current units": "density"}`` for areal-only current, else ``{}``."""
+    if "Current [A]" not in data.columns and "Current [mA.cm-2]" in data.columns:
+        return {"current units": "density"}
+    return {}
+
+
+def get_energy_units(options: dict | None) -> str:
+    """Energy units matching the current units: W.h for total, mW.h.cm-2 for density."""
+    _, capacity_units = get_current_and_capacity_units(options)
+    return {"A.h": "W.h", "mA.h.cm-2": "mW.h.cm-2"}[capacity_units]
+
+
 def check_for_duplicates(column_renamings: dict, data: pl.DataFrame) -> None:
     duplicates = []
     for c, n in column_renamings.items():

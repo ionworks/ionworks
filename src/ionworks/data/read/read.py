@@ -13,7 +13,6 @@ from ...api.validators import (
     validate_measurement_data,
 )
 from ..logger import logger
-from ..transform import CYCLE_CUMULATIVE_COLUMNS
 from ._metadata import take_known_start_time
 from .detect import detect_reader
 
@@ -289,14 +288,13 @@ class BaseReader:
         if "Time [s]" in data.columns:
             data = iwdata.transform.offset_duplicate_times(data)
 
-        step_options: dict[str, Any] = {}
-        if "Current [A]" not in data.columns:
-            if "Current [mA.cm-2]" in data.columns:
-                step_options.update({"current units": "density"})
-            else:
-                raise RuntimeError("Could not identify current units")
+        if (
+            "Current [A]" not in data.columns
+            and "Current [mA.cm-2]" not in data.columns
+        ):
+            raise RuntimeError("Could not identify current units")
         data = iwdata.transform.set_positive_current_for_discharge(
-            data, options=step_options
+            data, options=iwdata.util.get_current_units_options(data)
         )
 
         return data
@@ -406,6 +404,9 @@ def time_series(
         - "Cycle discharge energy [W.h]" : Discharge energy accumulated per cycle
         - "Cycle charge energy [W.h]" : Charge energy accumulated per cycle
         - "Power [W]" : Power in watts (Voltage [V] * Current [A])
+        For current density data ("Current [mA.cm-2]" with no "Current [A]") the
+        capacity and energy columns are in mA.h.cm-2 and mW.h.cm-2 instead, and
+        "Power [W]" is present only if the reader mapped one from the file.
         Additional columns may be present if specified in extra_column_mappings or
         extra_constant_columns.
     """
@@ -425,6 +426,7 @@ def time_series(
     )
 
     data = iwdata.transform.derive_impedance_components(data)
+    unit_options = iwdata.util.get_current_units_options(data)
 
     # Add constant columns
     if extra_constant_columns:
@@ -440,7 +442,7 @@ def time_series(
     else:
         # Create temporary step column using current sign method
         data = iwdata.transform.set_cumulative_step_number(
-            data, options={"method": "current sign"}
+            data, options={"method": "current sign", **unit_options}
         )
         # Calculate step count using the temporary column
         step_options = {"step column": "Step number"}
@@ -451,19 +453,27 @@ def time_series(
     # Add cycle count (always set, defaults to 0 if no cycle from cycler)
     data = iwdata.transform.set_cycle_count(data)
 
-    # Add capacity and energy columns
-    data = iwdata.transform.set_capacity(data, options=options)
-    data = iwdata.transform.set_energy(data, options=options)
-    data = iwdata.transform.set_cycle_cumulative_capacity(data, options=options)
-    data = iwdata.transform.set_cycle_cumulative_energy(data)
-    data = iwdata.transform.set_power(data)
-    data = iwdata.transform.clear_time_domain_columns_on_eis_rows(data)
+    data = _derive_cumulative_columns(data, unit_options)
 
     if save_dir:
         save_path = Path(save_dir) if isinstance(save_dir, str) else save_dir
         iwutil.save.csv(data, save_path / "time_series.csv")
 
     return data
+
+
+def _derive_cumulative_columns(data: pl.DataFrame, unit_options: dict) -> pl.DataFrame:
+    """Add capacity, energy, their per-cycle sums and power; clear them on EIS rows.
+
+    An existing "Power [W]" is kept, so a native column must already carry the
+    current's sign.
+    """
+    data = iwdata.transform.set_capacity(data, options=unit_options)
+    data = iwdata.transform.set_energy(data, options=unit_options)
+    data = iwdata.transform.set_cycle_cumulative_capacity(data, options=unit_options)
+    data = iwdata.transform.set_cycle_cumulative_energy(data, options=unit_options)
+    data = iwdata.transform.set_power(data)
+    return iwdata.transform.clear_time_domain_columns_on_eis_rows(data)
 
 
 def time_series_and_steps(
@@ -536,7 +546,6 @@ def time_series_and_steps(
         extra_column_mappings,
         extra_constant_columns,
         reader_options,
-        save_dir,
     )
 
     if "Step count" not in data.columns:
@@ -557,8 +566,12 @@ def time_series_and_steps(
                 IssueCode.CURRENT_SIGN_INDETERMINATE
             ):
                 logger.info("Detected wrong current sign convention, auto-fixing...")
-                # Flip current sign
-                data = data.with_columns((-pl.col("Current [A]")).alias("Current [A]"))
+                unit_options = iwdata.util.get_current_units_options(data)
+                current_units, _ = iwdata.util.get_current_and_capacity_units(
+                    unit_options
+                )
+                current_col = f"Current [{current_units}]"
+                data = data.with_columns((-pl.col(current_col)).alias(current_col))
                 # If a native (cycler-supplied) "Power [W]" column is present, its
                 # magnitude is authoritative but its sign was derived under the old,
                 # now-corrected current convention. Re-sign it from the corrected
@@ -573,30 +586,12 @@ def time_series_and_steps(
                 # convention. Force the integration path by clearing them first.
                 stale = [
                     c
-                    for c in (
-                        "Discharge capacity [A.h]",
-                        "Charge capacity [A.h]",
-                        "Discharge energy [W.h]",
-                        "Charge energy [W.h]",
-                        *CYCLE_CUMULATIVE_COLUMNS,
-                    )
+                    for c in iwdata.transform.cumulative_columns(unit_options)
                     if c in data.columns
                 ]
                 if stale:
                     data = data.drop(stale)
-                # Recalculate capacity and energy with correct sign. If "Power [W]"
-                # was native, it is already re-signed above, so _calculate_energy's
-                # direction-split (transform.py, which prefers an existing Power
-                # column over Voltage*Current) uses the corrected sign too.
-                data = iwdata.transform.set_capacity(data, options=reader_options)
-                data = iwdata.transform.set_energy(data, options=reader_options)
-                data = iwdata.transform.set_cycle_cumulative_capacity(
-                    data, options=reader_options
-                )
-                data = iwdata.transform.set_cycle_cumulative_energy(data)
-                # No-op if "Power [W]" already exists (native and re-signed above);
-                # otherwise derives it fresh from the now-corrected current.
-                data = iwdata.transform.set_power(data)
+                data = _derive_cumulative_columns(data, unit_options)
                 # Regenerate steps with fixed data
                 steps = iwdata.steps.summarize(data, cell_spec=cell_spec)
                 if not isinstance(steps, pl.DataFrame):
@@ -606,8 +601,10 @@ def time_series_and_steps(
             else:
                 raise
 
+    # Saved only now, so the files hold the sign-corrected data that is returned
     if save_dir:
         save_path = Path(save_dir) if isinstance(save_dir, str) else save_dir
+        iwutil.save.csv(data, save_path / "time_series.csv")
         iwutil.save.csv(steps, save_path / "steps.csv")
 
     return data, steps
@@ -631,6 +628,7 @@ def keep_required_columns(
     -------
     pl.DataFrame
         A new dataframe containing only the required columns:
+
         - "Time [s]"
         - "Current [A]"
         - "Voltage [V]"
@@ -649,6 +647,9 @@ def keep_required_columns(
         - "Discharge energy [W.h]"
         - "Charge energy [W.h]"
         - "Power [W]"
+        - their current density counterparts, "Current [mA.cm-2]" and the
+          "[mA.h.cm-2]" / "[mW.h.cm-2]" capacity and energy columns
+
         And any extra columns specified in extra_columns.
     """
     extra_columns = extra_columns or []
@@ -673,6 +674,11 @@ def keep_required_columns(
         "Discharge energy [W.h]",
         "Charge energy [W.h]",
         "Power [W]",
+        "Current [mA.cm-2]",
+        "Discharge capacity [mA.h.cm-2]",
+        "Charge capacity [mA.h.cm-2]",
+        "Discharge energy [mW.h.cm-2]",
+        "Charge energy [mW.h.cm-2]",
     ]
     columns_to_keep.extend([col for col in extra_columns if col not in columns_to_keep])
 

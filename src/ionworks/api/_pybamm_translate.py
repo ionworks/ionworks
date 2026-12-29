@@ -227,19 +227,19 @@ def carrying_discretisation(
     return carried
 
 
-#: The only attributes of a mesh generator that pybamm's ``Serialise`` writes.
+#: What a plain ``pybamm.MeshGenerator`` holds, the only kind the server rebuilds.
 _SERIALISED_GENERATOR_ATTRIBUTES = frozenset({"submesh_type", "submesh_params"})
 
 
 def check_serialisable_submeshes(simulation: pybamm.Simulation) -> None:
-    """Refuse mesh generators that would reach the server without their settings.
+    """Refuse mesh generators the server does not rebuild.
 
     Only a model sent whole carries its mesh; a built-in one is rebuilt with its
     class's own generators.
 
-    ``Serialise`` writes a generator as its submesh class and ``submesh_params``, so a
-    subclass keeping more (``ScikitFemGenerator3D``'s geometry type and element size)
-    would be rebuilt as a plain generator and fail, or mesh differently.
+    The server takes a submesh class and its ``submesh_params``. A generator with
+    settings of its own, as every 3D one has (``UnstructuredMeshGenerator``'s element
+    type, ``ScikitFemGenerator3D``'s element size), is not supported there yet.
 
     Parameters
     ----------
@@ -249,8 +249,8 @@ def check_serialisable_submeshes(simulation: pybamm.Simulation) -> None:
     Raises
     ------
     NotImplementedError
-        If its model is sent whole on a mesh generator whose settings ``Serialise``
-        drops, such as the ``ScikitFemGenerator3D`` of ``Basic3DThermalSPM``.
+        If its model is sent whole on a mesh generator with settings of its own, such
+        as the ``UnstructuredMeshGenerator`` of ``Basic3DThermalSPM``.
     """
     lost = {
         domain: type(item).__name__
@@ -260,16 +260,15 @@ def check_serialisable_submeshes(simulation: pybamm.Simulation) -> None:
     if lost and model_config(simulation._unprocessed_model) is None:
         named = ", ".join(f"{name} on '{domain}'" for domain, name in lost.items())
         raise NotImplementedError(
-            f"{_POC_LIMIT} meshes that pybamm's Serialise can send whole; this "
-            f"simulation uses {named}, whose own settings it does not write, so the "
-            "server cannot rebuild that mesh. 3D finite-element meshes, such as "
+            f"{_POC_LIMIT} meshes from a plain pybamm.MeshGenerator; this "
+            f"simulation uses {named}. Meshes built by a 3D mesh generator, such as "
             "pybamm.lithium_ion.Basic3DThermalSPM's, are not supported yet. Run "
             "this model locally with ionworks.pybamm.configure(local=True)."
         )
 
 
 def _serialised_whole(generator: Any) -> bool:
-    """Whether ``Serialise`` writes everything a mesh generator holds.
+    """Whether a mesh generator holds only a submesh class and its params.
 
     Reads ``__slots__`` as well as ``__dict__``: ``vars()`` alone would miss a slot,
     or raise for an object that has no ``__dict__``.

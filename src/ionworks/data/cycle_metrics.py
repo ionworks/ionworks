@@ -15,6 +15,8 @@ INPUT_COLUMNS = frozenset(
         "Charge capacity [mA.h.cm-2]",
         "Discharge energy [W.h]",
         "Charge energy [W.h]",
+        "Discharge energy [mW.h.cm-2]",
+        "Charge energy [mW.h.cm-2]",
         "Mean current [A]",
         "Duration [s]",
         "Min voltage [V]",
@@ -43,7 +45,9 @@ def get_cycle_metrics(
         - "Cycle count": Cycle identifier for each step
         - "Discharge capacity [A.h]" or "Discharge capacity [mA.h.cm-2]"
         - "Charge capacity [A.h]" or "Charge capacity [mA.h.cm-2]"
-        - Optionally "Discharge energy [W.h]" and "Charge energy [W.h]"
+        - Optionally "Discharge energy [W.h]" and "Charge energy [W.h]" (or
+          ``[mW.h.cm-2]`` with density units); all-null energy columns are
+          treated as absent
         - Optionally "Mean current [A]", "Duration [s]" for current calculations
           (positive current = discharge, negative current = charge)
         - Optionally "Min voltage [V]", "Max voltage [V]" for voltage range
@@ -61,6 +65,9 @@ def get_cycle_metrics(
         - "Cycle count": The cycle index (starting from 0)
         - "Discharge capacity [A.h]": Total discharge capacity for the cycle
         - "Charge capacity [A.h]": Total charge capacity for the cycle
+
+        With density units every capacity and energy column, throughput included,
+        is in mA.h.cm-2 and mW.h.cm-2 instead of A.h and W.h.
         - "Coulombic efficiency": Discharge capacity / Charge capacity
         - "Capacity retention": Discharge capacity / First cycle discharge capacity
         - "Capacity fade": 1 - Capacity retention
@@ -93,6 +100,13 @@ def get_cycle_metrics(
         **Temperature metrics (if temperature column available):**
         - "Mean temperature [degC]": Duration-weighted mean temperature
 
+    Raises
+    ------
+    ValueError
+        If "Cycle count" or the capacity columns for ``options``' units are
+        missing, or if the steps' capacity or energy is populated only in the
+        other units.
+
     Notes
     -----
     - Efficiencies are returned as ratios (not percentages), e.g., 0.99 for 99%
@@ -102,23 +116,44 @@ def get_cycle_metrics(
     - Current values are duration-weighted averages across relevant steps
     """
     _, capacity_units = iwdata.util.get_current_and_capacity_units(options)
+    energy_units = iwdata.util.get_energy_units(options)
 
     # Validate required columns
     discharge_cap_col = f"Discharge capacity [{capacity_units}]"
     charge_cap_col = f"Charge capacity [{capacity_units}]"
+    discharge_energy_col = f"Discharge energy [{energy_units}]"
+    charge_energy_col = f"Charge energy [{energy_units}]"
+
+    density = capacity_units != "A.h"
+    other_options = {"current units": "total" if density else "density"}
+    _, other_capacity_units = iwdata.util.get_current_and_capacity_units(other_options)
+    other_energy_units = iwdata.util.get_energy_units(other_options)
+
+    def populated(quantity: str, units: str) -> bool:
+        # steps.summarize writes all-null placeholders for the units it lacks
+        return all(
+            c in steps.columns and steps[c].null_count() < steps.height
+            for c in (f"Discharge {quantity} [{units}]", f"Charge {quantity} [{units}]")
+        )
+
+    def check_units(quantity: str, units: str, other_units: str) -> None:
+        if not populated(quantity, units) and populated(quantity, other_units):
+            raise ValueError(
+                f"Steps {quantity} is in {other_units} but these options expect "
+                f"{units}; set 'current units' to match the steps"
+            )
 
     if "Cycle count" not in steps.columns:
         raise ValueError("Steps DataFrame must contain 'Cycle count' column")
+    check_units("capacity", capacity_units, other_capacity_units)
     if discharge_cap_col not in steps.columns:
         raise ValueError(f"Steps DataFrame must contain '{discharge_cap_col}' column")
     if charge_cap_col not in steps.columns:
         raise ValueError(f"Steps DataFrame must contain '{charge_cap_col}' column")
 
     # Check for optional columns
-    has_energy = (
-        "Discharge energy [W.h]" in steps.columns
-        and "Charge energy [W.h]" in steps.columns
-    )
+    check_units("energy", energy_units, other_energy_units)
+    has_energy = populated("energy", energy_units)
     has_current = "Mean current [A]" in steps.columns
     has_duration = "Duration [s]" in steps.columns
     has_voltage = (
@@ -137,8 +172,8 @@ def get_cycle_metrics(
     if has_energy:
         agg_exprs.extend(
             [
-                pl.col("Discharge energy [W.h]").sum().alias("Discharge energy [W.h]"),
-                pl.col("Charge energy [W.h]").sum().alias("Charge energy [W.h]"),
+                pl.col(discharge_energy_col).sum().alias(discharge_energy_col),
+                pl.col(charge_energy_col).sum().alias(charge_energy_col),
             ]
         )
 
@@ -173,8 +208,8 @@ def get_cycle_metrics(
     # Calculate energy efficiency if energy columns are available
     if has_energy:
         cycle_data = cycle_data.with_columns(
-            pl.when(pl.col("Charge energy [W.h]") > 0)
-            .then(pl.col("Discharge energy [W.h]") / pl.col("Charge energy [W.h]"))
+            pl.when(pl.col(charge_energy_col) > 0)
+            .then(pl.col(discharge_energy_col) / pl.col(charge_energy_col))
             .otherwise(None)
             .alias("Energy efficiency")
         )
@@ -201,11 +236,11 @@ def get_cycle_metrics(
 
     # Calculate energy retention and fade relative to first cycle
     if has_energy:
-        first_cycle_energy = cycle_data.get_column("Discharge energy [W.h]")[0]
+        first_cycle_energy = cycle_data.get_column(discharge_energy_col)[0]
 
         if first_cycle_energy is not None and first_cycle_energy > 0:
             cycle_data = cycle_data.with_columns(
-                (pl.col("Discharge energy [W.h]") / first_cycle_energy).alias(
+                (pl.col(discharge_energy_col) / first_cycle_energy).alias(
                     "Energy retention"
                 )
             )
@@ -299,9 +334,9 @@ def get_cycle_metrics(
     # Calculate energy throughput (cumulative absolute energy)
     if has_energy:
         cycle_data = cycle_data.with_columns(
-            (pl.col("Discharge energy [W.h]") + pl.col("Charge energy [W.h]"))
+            (pl.col(discharge_energy_col) + pl.col(charge_energy_col))
             .cum_sum()
-            .alias("Energy throughput [W.h]")
+            .alias(f"Energy throughput [{energy_units}]")
         )
 
     return cycle_data

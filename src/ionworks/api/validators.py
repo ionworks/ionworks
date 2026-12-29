@@ -531,6 +531,11 @@ def validate_positive_current_is_discharge(  # noqa: PLR0913
         return []
 
     charge_fraction = charge_weight / total_weight
+    fix_args = (
+        "(data)"
+        if current_col == "Current [A]"
+        else '(data, options={"current units": "density"})'
+    )
     if charge_fraction >= 0.75:
         return [
             ValidationIssue(
@@ -539,7 +544,7 @@ def validate_positive_current_is_discharge(  # noqa: PLR0913
                 "be charge, not discharge. Voltage increases when current is "
                 "positive, but for discharge, voltage should decrease. Use "
                 "ionworks.data.transform.set_positive_current_for_discharge"
-                "(data) to fix this.",
+                f"{fix_args} to fix this.",
                 payload={"charge_fraction": charge_fraction},
             )
         ]
@@ -559,7 +564,7 @@ def validate_positive_current_is_discharge(  # noqa: PLR0913
                     "unsigned (magnitude-only) but contains both charge and "
                     "discharge steps. Sign it using the cycler mode column via "
                     "ionworks.data.transform.set_positive_current_for_discharge"
-                    "(data) before validation.",
+                    f"{fix_args} before validation.",
                     payload={"charge_fraction": charge_fraction},
                 )
             ]
@@ -2128,7 +2133,13 @@ def running_step_reset_integral(
         Running per-step integral, same length as ``signed``, reset to 0
         at the first row of each step.
     """
-    integrated = cumulative_trapezoid(signed, time, initial=0.0) / 3600.0
+    if len(time) == 0:
+        return np.zeros(0)
+    # An untimed row (an EIS sweep) contributes nothing to either neighbouring
+    # interval, so it cannot carry NaN into the rows after it
+    increments = np.diff(time) * (signed[1:] + signed[:-1]) / 2
+    increments[~np.isfinite(np.diff(time))] = 0.0
+    integrated = np.concatenate([[0.0], np.cumsum(increments)]) / 3600.0
     if boundary_idx is None:
         if step_data is None:
             return integrated
@@ -2172,39 +2183,36 @@ def worst_row_relative_error(
     return worst_idx, float(diff[worst_idx]) / max_scale, max_scale
 
 
+def _units_of(column: str) -> str:
+    """The units in a column name's trailing brackets, e.g. "A.h"."""
+    return column[column.rfind("[") + 1 : -1]
+
+
 def validate_capacity_energy_from_current_power(
     df: DataFrame,
     step_col: str = "Step count",
     time_col: str = "Time [s]",
     current_col: str = "Current [A]",
     voltage_col: str = "Voltage [V]",
-    power_col: str = "Power [W]",
+    power_col: str | None = "Power [W]",
     discharge_capacity_col: str = "Discharge capacity [A.h]",
     charge_capacity_col: str = "Charge capacity [A.h]",
     discharge_energy_col: str = "Discharge energy [W.h]",
     charge_energy_col: str = "Charge energy [W.h]",
     tolerance: float = CAPACITY_ENERGY_INTEGRAL_TOLERANCE,
 ) -> list[ValidationIssue]:
-    """Validate cumulative capacity/energy columns match integrals of current/power.
+    """Check cumulative capacity and energy against integrals of current and power.
 
-    Builds a running trapezoidal integral over the whole time series and
-    compares it row-by-row against the reported cumulative columns. The
-    reported columns reset to 0 at the start of each step, so the integral
-    is reset the same way and the comparison is made on the running
-    within-step accumulator. With the platform sign convention (positive
-    current = discharge):
+    Both reset at each step. With positive current as discharge:
 
     - Discharge capacity [A.h] ≈ ∫ max(I, 0) dt / 3600
     - Charge capacity [A.h]    ≈ ∫ max(-I, 0) dt / 3600
     - Discharge energy [W.h]   ≈ ∫ max(P, 0) dt / 3600
     - Charge energy [W.h]      ≈ ∫ max(-P, 0) dt / 3600
 
-    The reported series and the integrated series are compared at every row.
-    The relative error is the maximum absolute deviation across the whole
-    series divided by the maximum cumulative value reached on either side,
-    so a local discrepancy that later cancels out still triggers the check.
-    A single issue is raised per cumulative column whose error exceeds
-    ``tolerance``. Columns missing from ``df`` are silently skipped.
+    The worst deviation at any row, relative to the larger series' maximum, is
+    what counts, so a discrepancy that later cancels out still fails. Columns
+    missing from ``df`` are skipped.
 
     Parameters
     ----------
@@ -2219,8 +2227,8 @@ def validate_capacity_energy_from_current_power(
     voltage_col : str, optional
         Name of the terminal voltage column [V]. Used to derive power as
         ``V * I`` when ``power_col`` is not present in ``df``.
-    power_col : str, optional
-        Name of the signed power column [W]. When absent, power is
+    power_col : str or None, optional
+        Name of the signed power column [W]. When None or absent, power is
         computed from ``voltage_col * current_col``.
     discharge_capacity_col, charge_capacity_col : str, optional
         Names of the cumulative capacity columns [A.h].
@@ -2265,7 +2273,7 @@ def validate_capacity_energy_from_current_power(
         if _has_column(df, current_col)
         else None
     )
-    if _has_column(df, power_col):
+    if power_col is not None and _has_column(df, power_col):
         power = np.asarray(_get_column(df, power_col), dtype=float)
         power_source = power_col
     elif current is not None and _has_column(df, voltage_col):
@@ -2285,7 +2293,7 @@ def validate_capacity_energy_from_current_power(
             discharge_capacity_col,
             current,
             current_col,
-            "A.h",
+            _units_of(discharge_capacity_col),
             "max(I, 0)",
             +1,
             IssueCode.DISCHARGE_CAPACITY_INTEGRAL_MISMATCH,
@@ -2294,7 +2302,7 @@ def validate_capacity_energy_from_current_power(
             charge_capacity_col,
             current,
             current_col,
-            "A.h",
+            _units_of(charge_capacity_col),
             "max(-I, 0)",
             -1,
             IssueCode.CHARGE_CAPACITY_INTEGRAL_MISMATCH,
@@ -2303,7 +2311,7 @@ def validate_capacity_energy_from_current_power(
             discharge_energy_col,
             power,
             power_source,
-            "W.h",
+            _units_of(discharge_energy_col),
             "max(P, 0)",
             +1,
             IssueCode.DISCHARGE_ENERGY_INTEGRAL_MISMATCH,
@@ -2312,7 +2320,7 @@ def validate_capacity_energy_from_current_power(
             charge_energy_col,
             power,
             power_source,
-            "W.h",
+            _units_of(charge_energy_col),
             "max(-P, 0)",
             -1,
             IssueCode.CHARGE_ENERGY_INTEGRAL_MISMATCH,
@@ -2671,14 +2679,35 @@ def validate_measurement_data(
             if rated_capacity is not None and "eis_impedance_magnitude" not in skip:
                 all_errors.extend(validate_eis_impedance_magnitude(df, rated_capacity))
     else:
-        all_errors.extend(validate_positive_current_is_discharge(df, step_col=step_col))
+        density = not _has_column(df, "Current [A]") and _has_column(
+            df, "Current [mA.cm-2]"
+        )
+        current_col = "Current [mA.cm-2]" if density else "Current [A]"
+        capacity_units, energy_units = (
+            ("mA.h.cm-2", "mW.h.cm-2") if density else ("A.h", "W.h")
+        )
+        unit_cols = {
+            "discharge_capacity_col": f"Discharge capacity [{capacity_units}]",
+            "charge_capacity_col": f"Charge capacity [{capacity_units}]",
+            "discharge_energy_col": f"Discharge energy [{energy_units}]",
+            "charge_energy_col": f"Charge energy [{energy_units}]",
+        }
+        all_errors.extend(
+            validate_positive_current_is_discharge(
+                df, current_col=current_col, step_col=step_col
+            )
+        )
         all_errors.extend(validate_time_missing_only_on_eis_rows(df))
         all_errors.extend(validate_time_starts_at_zero(df))
         all_errors.extend(validate_time_monotonic(df))
         all_errors.extend(validate_step_count_sequential(df))
 
         if _has_column(df, step_col):
-            all_errors.extend(validate_cumulative_values_reset_per_step(df, step_col))
+            all_errors.extend(
+                validate_cumulative_values_reset_per_step(
+                    df, step_col, cumulative_cols=list(unit_cols.values())
+                )
+            )
 
         if strict:
             if _has_column(df, step_col):
@@ -2687,8 +2716,16 @@ def validate_measurement_data(
                 if "cycle_constant_within_step" not in skip:
                     all_errors.extend(validate_cycle_constant_within_step(df, step_col))
                 if "capacity_energy_from_current_power" not in skip:
+                    # Per-area energy is per-area current times voltage; a
+                    # Power [W] column cannot be put per area
                     all_errors.extend(
-                        validate_capacity_energy_from_current_power(df, step_col)
+                        validate_capacity_energy_from_current_power(
+                            df,
+                            step_col,
+                            current_col=current_col,
+                            power_col=None if density else "Power [W]",
+                            **unit_cols,
+                        )
                     )
 
             if "time_gaps" not in skip:

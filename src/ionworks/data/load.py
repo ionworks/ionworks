@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 import math
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -150,6 +151,37 @@ def _preceding_direction(steps_pl: pl.DataFrame, start_row: int) -> str | None:
     return "discharge" if moved["Mean current [A]"][-1] > 0 else "charge"
 
 
+def _hysteresis_state(direction: str | None, electrode: str) -> float:
+    """An electrode's initial hysteresis state after the cell was driven ``direction``.
+
+    Charging lithiates the negative electrode and delithiates the positive, so after
+    a charge the negative electrode starts on its lithiation branch (-1) and the
+    positive on its delithiation branch (1); a discharge flips both.
+
+    Parameters
+    ----------
+    direction : str or None
+        ``"charge"``, ``"discharge"``, or None when the history is unknown.
+    electrode : str
+        ``"negative"`` or ``"positive"``.
+
+    Returns
+    -------
+    float
+        -1, 1, or 0 (the average of the branches) when ``direction`` is None.
+    """
+    if electrode not in ("negative", "positive"):
+        raise ValueError(
+            f"electrode must be 'negative' or 'positive'; got {electrode!r}"
+        )
+    if direction not in ("charge", "discharge", None):
+        raise ValueError(
+            f"direction must be 'charge', 'discharge' or None; got {direction!r}"
+        )
+    cell = {"charge": 1.0, "discharge": -1.0, None: 0.0}[direction]
+    return -cell if electrode == "negative" else cell
+
+
 #: Slack on a window bound, absorbing the float round-trip of a stored pin.
 _TIME_WINDOW_TOLERANCE_S = 1e-6
 
@@ -235,50 +267,113 @@ def window_rows(frame, time_range):
     return kept
 
 
-def _slice_steps(steps, first_step=None, last_step=None):
+@dataclass(frozen=True, eq=False)
+class StepWindow:
+    """The steps a ``first_step``/``last_step`` selection keeps, and where they start.
+
+    Made by :func:`step_window` from the step summary alone.
+
+    Attributes
+    ----------
+    steps : pl.DataFrame
+        The kept rows of the step summary.
+    start_index, end_index : int
+        The time-series rows ``[start_index, end_index)`` the kept steps cover;
+        ``start_index`` is the window's first sample.
+    initial_voltage : float or None
+        The start voltage of the first kept step when it is the measurement's first,
+        otherwise the end voltage of the step before it. None for an empty summary,
+        or when that step has no voltage.
+    initial_direction : str or None
+        ``"charge"`` or ``"discharge"``: the direction of the nearest step started
+        before the window that moved charge, skipping rests and EIS. None when
+        nothing before the window moved charge.
+    """
+
+    steps: pl.DataFrame
+    start_index: int
+    end_index: int
+    initial_voltage: float | None
+    initial_direction: str | None
+
+    def initial_hysteresis_state(self, electrode: str) -> float:
+        """An electrode's hysteresis state at the start of the window.
+
+        -1 for the lithiation branch, 1 for delithiation: after a charge the
+        negative electrode is at -1 and the positive at 1, after a discharge the
+        reverse, and 0 (the average) when nothing before the window moved charge.
+
+        Parameters
+        ----------
+        electrode : str
+            ``"negative"`` or ``"positive"``.
+        """
+        return _hysteresis_state(self.initial_direction, electrode)
+
+
+def step_window(steps, first_step=None, last_step=None) -> StepWindow:
     """Select the steps from ``first_step`` to ``last_step`` of a step summary.
+
+    The steps a ``DataLoader`` with these options keeps, and the start state it
+    reports, found without the time series.
 
     Parameters
     ----------
     steps : pl.DataFrame, pd.DataFrame or dict
-        The measurement's full step summary, one row per step.
+        The measurement's full step summary, as produced by
+        :func:`ionworks.data.steps.summarize`.
     first_step, last_step : int, str or dict, optional
-        The first and last step to keep, in any form the ``DataLoader``
-        ``first_step``/``last_step`` options accept. Default to the first and last
-        step of the summary.
+        The first and last step to keep, in any form the ``DataLoader`` options
+        accept. Default to the first and last step of the summary.
 
     Returns
     -------
-    tuple
-        ``(sliced_steps, initial_voltage, start_idx, end_idx)``: the kept steps as a
-        Polars DataFrame; the voltage the kept window starts at (the start voltage of
-        step 0, otherwise the end voltage of the step before ``first_step``); and
-        the time-series row range ``[start_idx, end_idx)`` the kept steps cover. An
-        empty summary gives ``(steps, None, 0, 0)``.
+    StepWindow
+
+    Raises
+    ------
+    ValueError
+        If a bound names no step of the summary, or ``last_step`` comes before
+        ``first_step``.
+
+    Examples
+    --------
+    >>> window = iw.data.step_window(steps, first_step=3)
+    >>> window.initial_voltage, window.initial_hysteresis_state("negative")
     """
     steps_pl = DataLoader._to_polars(steps)
     if steps_pl.height == 0:
-        return steps_pl, None, 0, 0
+        return StepWindow(steps_pl, 0, 0, None, None)
 
-    first_step_idx = DataLoader._get_step(first_step, steps_pl, first=True)
-    last_step_idx = DataLoader._get_step(last_step, steps_pl, first=False)
-
-    if last_step_idx < first_step_idx:
+    first = DataLoader._get_step(first_step, steps_pl, first=True)
+    last = DataLoader._get_step(last_step, steps_pl, first=False)
+    n = steps_pl.height
+    for name, idx in (("first_step", first), ("last_step", last)):
+        if not 0 <= idx < n:
+            raise ValueError(
+                f"{name} {idx} is not a step of this measurement, whose steps are "
+                f"0-{n - 1}"
+            )
+    if last < first:
         raise ValueError(
-            f"last_step ({last_step_idx}) must not be less than "
-            f"first_step ({first_step_idx})"
+            f"last_step ({last}) must not be less than first_step ({first})"
         )
 
-    sliced_steps_pl = steps_pl.slice(first_step_idx, last_step_idx - first_step_idx + 1)
-
-    if first_step_idx == 0:
-        initial_voltage = float(sliced_steps_pl["Start voltage [V]"][0])
+    sliced = steps_pl.slice(first, last - first + 1)
+    if first == 0:
+        voltage = sliced["Start voltage [V]"][0]
     else:
-        initial_voltage = float(steps_pl["End voltage [V]"][first_step_idx - 1])
-
-    start_idx = int(sliced_steps_pl["Start index"][0])
-    end_idx = int(sliced_steps_pl["End index"][-1]) + 1
-    return sliced_steps_pl, initial_voltage, start_idx, end_idx
+        voltage = steps_pl["End voltage [V]"][first - 1]
+    # Data recorded without a voltage, such as an impedance spectrum, has none.
+    initial_voltage = None if voltage is None or math.isnan(voltage) else float(voltage)
+    start = int(sliced["Start index"][0])
+    return StepWindow(
+        steps=sliced,
+        start_index=start,
+        end_index=int(sliced["End index"][-1]) + 1,
+        initial_voltage=initial_voltage,
+        initial_direction=_preceding_direction(steps_pl, start),
+    )
 
 
 class DataLoader:
@@ -505,6 +600,22 @@ class DataLoader:
         else:
             self._ensure_steps_loaded()
 
+    def initial_hysteresis_state(self, electrode: str) -> float:
+        """An electrode's hysteresis state at the start of the window.
+
+        Read from ``initial_direction``: -1 for the lithiation branch, 1 for
+        delithiation. After a charge the negative electrode is at -1 and the positive
+        at 1, after a discharge the reverse, and 0 (the average) when nothing before
+        the window moved charge. Use it as the ``"Initial hysteresis state in
+        <electrode> electrode"`` of every phase with hysteresis.
+
+        Parameters
+        ----------
+        electrode : str
+            ``"negative"`` or ``"positive"``.
+        """
+        return _hysteresis_state(self.initial_direction, electrode)
+
     @property
     def initial_temperature(self) -> float | None:
         """Temperature [degC] at the start of the window, or None when not recorded."""
@@ -538,15 +649,12 @@ class DataLoader:
         steps_pl = self._to_polars(steps)
 
         self._original_steps_pl = steps_pl
-        sliced_steps_pl, initial_voltage, start_idx, end_idx = _slice_steps(
-            steps_pl, self._first_step, self._last_step
-        )
-        self._steps_pl = sliced_steps_pl
-
-        self._initial_voltage = initial_voltage
-        self._initial_direction = _preceding_direction(steps_pl, start_idx)
-        self._start_idx = start_idx
-        self._end_idx = end_idx
+        window = step_window(steps_pl, self._first_step, self._last_step)
+        self._steps_pl = window.steps
+        self._initial_voltage = window.initial_voltage
+        self._initial_direction = window.initial_direction
+        self._start_idx = window.start_index
+        self._end_idx = window.end_index
 
     def _step_window(self):
         """The rows the chosen steps select, or None when they select them all.
@@ -898,18 +1006,15 @@ class DataLoader:
         self._original_time_series_pl = time_series_pl
         self._original_steps_pl = steps_pl
 
-        sliced_steps_pl, initial_voltage, start_idx, end_idx = _slice_steps(
-            steps_pl, self._first_step, self._last_step
+        window = step_window(steps_pl, self._first_step, self._last_step)
+        start_idx, end_idx = self._apply_time_range(
+            time_series_pl, window.start_index, window.end_index
         )
-        self._steps_pl = sliced_steps_pl
-
-        start_idx, end_idx = self._apply_time_range(time_series_pl, start_idx, end_idx)
-        sliced_steps_pl = self._clip_steps_to_window(
-            sliced_steps_pl, time_series_pl, start_idx, end_idx
+        self._steps_pl = self._clip_steps_to_window(
+            window.steps, time_series_pl, start_idx, end_idx
         )
-        self._steps_pl = sliced_steps_pl
 
-        self._initial_voltage = initial_voltage
+        self._initial_voltage = window.initial_voltage
         self._initial_direction = _preceding_direction(steps_pl, start_idx)
         self._start_idx = start_idx
         self._end_idx = end_idx
@@ -2336,15 +2441,15 @@ class DataLoader:
                 f"steps.height={n_steps}"
             )
 
-        sliced_steps_pl, initial_voltage, start_idx, end_idx = _slice_steps(
-            steps_pl, first_step_idx, last_step_idx
-        )
+        window = step_window(steps_pl, first_step_idx, last_step_idx)
+        sliced_steps_pl, initial_voltage = window.steps, window.initial_voltage
+        start_idx, end_idx = window.start_index, window.end_index
         # Steps before this loader's own window are not in its table, so when none
         # in it moved charge the slice starts in this loader's own state.
         inherited = getattr(self, "_direction_override", _UNSET)
         if inherited is _UNSET:
             inherited = self._initial_direction
-        initial_direction = _preceding_direction(steps_pl, start_idx) or inherited
+        initial_direction = window.initial_direction or inherited
         capacity_column = getattr(self, "_capacity_column", None)
         transforms = getattr(self, "_transforms", {})
 

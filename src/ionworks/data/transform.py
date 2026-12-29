@@ -15,6 +15,7 @@ from ..api.validators import (
     validate_positive_current_is_discharge,
     worst_row_relative_error,
 )
+from .util import get_current_and_capacity_units, get_energy_units
 
 
 def _sign_with_tolerance(x: np.ndarray, tol: float | None = None) -> np.ndarray:
@@ -368,7 +369,8 @@ def offset_duplicate_times(data: pl.DataFrame, offset: float = 1e-6) -> pl.DataF
         if max_iter == 0:
             raise ValueError("Offsetting duplicate times failed")
 
-    return data.with_columns(pl.Series("Time [s]", t))
+    # Untimed rows (EIS sweeps) stay null rather than becoming NaN
+    return data.with_columns(pl.Series("Time [s]", t, nan_to_null=True))
 
 
 def _apply_step_resets(
@@ -544,8 +546,36 @@ def _calculate_capacity(
     return discharge_capacity, charge_capacity
 
 
-#: Written by :func:`set_cycle_cumulative_capacity` and
-#: :func:`set_cycle_cumulative_energy`.
+def cumulative_columns(options: dict | None = None) -> tuple[str, ...]:
+    """Capacity and energy columns written by :func:`set_capacity`, :func:`set_energy`
+    and their per-cycle counterparts, in the units ``options`` selects.
+
+    Parameters
+    ----------
+    options : dict, optional
+        Options selecting the current units. The default is None (total current).
+
+    Returns
+    -------
+    tuple[str, ...]
+        The per-step and per-cycle discharge and charge capacity and energy columns.
+    """
+    _, capacity_units = get_current_and_capacity_units(options)
+    energy_units = get_energy_units(options)
+    return tuple(
+        f"{prefix}{kind} {quantity} [{units}]"
+        for prefix, kind in (
+            ("", "Discharge"),
+            ("", "Charge"),
+            ("Cycle ", "discharge"),
+            ("Cycle ", "charge"),
+        )
+        for quantity, units in (("capacity", capacity_units), ("energy", energy_units))
+    )
+
+
+#: Total-current columns written by :func:`set_cycle_cumulative_capacity` and
+#: :func:`set_cycle_cumulative_energy`; :func:`cumulative_columns` covers density.
 CYCLE_CUMULATIVE_COLUMNS = (
     "Cycle discharge capacity [A.h]",
     "Cycle charge capacity [A.h]",
@@ -555,11 +585,8 @@ CYCLE_CUMULATIVE_COLUMNS = (
 
 # Time-domain quantities an EIS sweep does not measure.
 _EIS_ABSENT_COLUMNS = (
-    "Discharge capacity [A.h]",
-    "Charge capacity [A.h]",
-    "Discharge energy [W.h]",
-    "Charge energy [W.h]",
-    *CYCLE_CUMULATIVE_COLUMNS,
+    *cumulative_columns(),
+    *cumulative_columns({"current units": "density"}),
     "Power [W]",
 )
 
@@ -666,24 +693,12 @@ def set_power(data: pl.DataFrame) -> pl.DataFrame:
 
 
 def resign_power_from_current(data: pl.DataFrame) -> pl.DataFrame:
-    """
-    Re-sign an existing "Power [W]" column to match "Current [A]"'s sign,
-    preserving the column's magnitude.
+    """Re-sign a native "Power [W]" to match the current's sign, keeping its magnitude.
 
-    Used when a native (cycler-supplied) "Power [W]" column was computed
-    under a current sign convention that has since been corrected (e.g. by
-    ``set_positive_current_for_discharge`` or a validator-triggered sign
-    flip). The magnitude of a native power reading is authoritative even if
-    it doesn't exactly equal Voltage [V] * Current [A] (different sampling
-    instant, calibration, etc.), so only its sign is re-derived — the same
-    principle ``_split_cumulative_by_direction`` applies to a native
-    capacity/energy column's direction. A no-op if "Power [W]" or
-    "Current [A]" is absent.
-
-    Where "Current [A]" is exactly zero, null, or NaN, ``sign()`` gives no
-    usable direction; the row's own existing "Power [W]" value is kept
-    as-is rather than being zeroed, nulled, or NaN'd out, so a nonzero
-    relaxation-period power reading is never silently destroyed.
+    A cycler's power reading stays authoritative where it differs from V * I, so
+    after a current sign correction only its direction is re-derived. The current
+    is "Current [A]", or "Current [mA.cm-2]" when that is the only one. Rows with
+    zero, null or NaN current keep their power as it is.
 
     Parameters
     ----------
@@ -693,12 +708,16 @@ def resign_power_from_current(data: pl.DataFrame) -> pl.DataFrame:
     Returns
     -------
     pl.DataFrame
-        The data with "Power [W]" re-signed to match "Current [A]", or
+        The data with "Power [W]" re-signed to match the current, or
         unchanged if either column is absent.
     """
-    if "Power [W]" not in data.columns or "Current [A]" not in data.columns:
+    current_units, _ = iwdata.util.get_current_and_capacity_units(
+        iwdata.util.get_current_units_options(data)
+    )
+    current_col = f"Current [{current_units}]"
+    if "Power [W]" not in data.columns or current_col not in data.columns:
         return data
-    current_sign = pl.col("Current [A]").sign()
+    current_sign = pl.col(current_col).sign()
     # (current_sign == 0) is null (falsy in `when`) when Current [A] is null,
     # and sign(NaN) is NaN (also not caught by == 0), so null and NaN current
     # must both be checked explicitly alongside zero current — otherwise
@@ -725,7 +744,8 @@ def _calculate_energy(
     it into discharge and charge based on power direction. Finally, calculates
     energies using cumulative trapezoidal integration if no energy columns are
     found. Resets energy to zero at each step boundary if step information is
-    available.
+    available. With density current units the energy is in mW.h.cm-2, and a
+    "Power [W]" column is ignored because it cannot be put per area.
 
     Parameters
     ----------
@@ -739,11 +759,11 @@ def _calculate_energy(
     tuple[np.ndarray, np.ndarray]
         Discharge energy and charge energy as numpy arrays.
     """
-    # Calculate power from current and voltage if Power column doesn't exist
-    if "Power [W]" in data.columns:
+    current_units, _ = iwdata.util.get_current_and_capacity_units(options)
+    energy_units = iwdata.util.get_energy_units(options)
+    if current_units == "A" and "Power [W]" in data.columns:
         power = data.get_column("Power [W]").to_numpy()
     else:
-        current_units, _ = iwdata.util.get_current_and_capacity_units(options)
         current = data.get_column(f"Current [{current_units}]").to_numpy()
         voltage = data.get_column("Voltage [V]").to_numpy()
         power = current * voltage
@@ -754,12 +774,11 @@ def _calculate_energy(
         step_numbers = data.get_column("Step count").to_numpy()
 
     # First check if charge/discharge energy columns exist
-    if (
-        "Discharge energy [W.h]" in data.columns
-        and "Charge energy [W.h]" in data.columns
-    ):
-        discharge_energy = data.get_column("Discharge energy [W.h]").to_numpy()
-        charge_energy = data.get_column("Charge energy [W.h]").to_numpy()
+    discharge_col = f"Discharge energy [{energy_units}]"
+    charge_col = f"Charge energy [{energy_units}]"
+    if discharge_col in data.columns and charge_col in data.columns:
+        discharge_energy = data.get_column(discharge_col).to_numpy()
+        charge_energy = data.get_column(charge_col).to_numpy()
         # Apply step resets if step numbers available
         if step_numbers is not None:
             discharge_energy, charge_energy = _apply_step_resets(
@@ -771,8 +790,9 @@ def _calculate_energy(
         return discharge_energy, charge_energy
 
     # Check if single energy column exists
-    if "Energy [W.h]" in data.columns:
-        energy = data.get_column("Energy [W.h]").to_numpy()
+    energy_col = f"Energy [{energy_units}]"
+    if energy_col in data.columns:
+        energy = data.get_column(energy_col).to_numpy()
         return _split_cumulative_by_direction(energy, power, step_numbers)
 
     # Otherwise, calculate using cumulative trapezoidal integration with
@@ -791,8 +811,9 @@ def _calculate_energy(
 def set_energy(data: pl.DataFrame, options: dict | None = None) -> pl.DataFrame:
     """
     Calculate discharge and charge energy for the data and assign them to new
-    columns called "Discharge energy [W.h]" and "Charge energy [W.h]"
-    Drops the single "Energy [W.h]" column if it exists.
+    columns called "Discharge energy [W.h]" and "Charge energy [W.h]" (or
+    ``[mW.h.cm-2]`` with density units). Drops the single "Energy [W.h]" column if
+    it exists.
 
     Parameters
     ----------
@@ -807,17 +828,16 @@ def set_energy(data: pl.DataFrame, options: dict | None = None) -> pl.DataFrame:
         The data with discharge and charge energy columns added, and single
         energy column removed if it existed.
     """
+    energy_units = iwdata.util.get_energy_units(options)
     discharge_energy, charge_energy = _calculate_energy(data, options)
     result = data.with_columns(
         [
-            pl.Series("Discharge energy [W.h]", discharge_energy),
-            pl.Series("Charge energy [W.h]", charge_energy),
+            pl.Series(f"Discharge energy [{energy_units}]", discharge_energy),
+            pl.Series(f"Charge energy [{energy_units}]", charge_energy),
         ]
     )
     # Drop single energy column if it exists
-    if "Energy [W.h]" in result.columns:
-        result = result.drop("Energy [W.h]")
-    return result
+    return result.drop(f"Energy [{energy_units}]", strict=False)
 
 
 def get_cycle_cumulative(data: pl.DataFrame, column: str) -> pl.Series:
@@ -914,26 +934,33 @@ def set_cycle_cumulative_capacity(
     )
 
 
-def set_cycle_cumulative_energy(data: pl.DataFrame) -> pl.DataFrame:
+def set_cycle_cumulative_energy(
+    data: pl.DataFrame, options: dict | None = None
+) -> pl.DataFrame:
     """Add discharge and charge energy accumulated from the start of each cycle.
 
-    Adds "Cycle discharge energy [W.h]" and "Cycle charge energy [W.h]", the energy
-    counterparts of :func:`set_cycle_cumulative_capacity`.
+    Adds "Cycle discharge energy [W.h]" and "Cycle charge energy [W.h]" (or
+    ``[mW.h.cm-2]`` with density units), the energy counterparts of
+    :func:`set_cycle_cumulative_capacity`.
 
     Parameters
     ----------
     data : pl.DataFrame
         Time series with "Step count", "Cycle count", "Discharge energy [W.h]" and
-        "Charge energy [W.h]". Run :func:`set_energy` first if they are absent.
+        "Charge energy [W.h]" (or ``[mW.h.cm-2]`` with density units). Run
+        :func:`set_energy` first if they are absent.
+    options : dict, optional
+        Options selecting the energy units. The default is None (``W.h``).
 
     Returns
     -------
     pl.DataFrame
         The data with the two cycle energy columns added.
     """
+    energy_units = iwdata.util.get_energy_units(options)
     return data.with_columns(
-        get_cycle_cumulative(data, f"{kind} energy [W.h]").alias(
-            f"Cycle {kind.lower()} energy [W.h]"
+        get_cycle_cumulative(data, f"{kind} energy [{energy_units}]").alias(
+            f"Cycle {kind.lower()} energy [{energy_units}]"
         )
         for kind in ("Discharge", "Charge")
     )
@@ -1172,8 +1199,7 @@ def set_positive_current_for_discharge(
     pl.DataFrame
         The data with the current direction set to positive current is discharging.
     """
-    options = options or {}
-    options["method"] = "current sign"
+    options = {**(options or {}), "method": "current sign"}
 
     current_units, _ = iwdata.util.get_current_and_capacity_units(options)
     current_col = f"Current [{current_units}]"
